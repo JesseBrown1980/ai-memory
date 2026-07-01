@@ -324,6 +324,20 @@ diagram, crate breakdown, schema notes, and invariants.
 - **[cognee](https://github.com/topoteretes/cognee)** - pipeline composition and triplet embeddings.
 - **[A-MEM](https://arxiv.org/abs/2502.12110)** - Zettelkasten-style atomic notes with link evolution.
 
+## Prism/Comb 0-loss (2026-07-01) — Asolaria satellite note
+
+Memory recall here is **referential naming, not compression**: a
+`memory_query` hit is a coordinate against a store that holds the full
+content, so `H(memory | store) = 0` — the name relocates entropy and
+never claims to beat Shannon's bound. The same bijection law behind
+Asolaria's prism/comb (forward = comb/isolation, backward =
+prism/reconstruction) makes wiki recall exact by construction.
+Scope: only the 256↔1024 transcode is MEASURED (Q-PRISM `53023b6`,
+sha256-identical round-trip); the 43+ level ladder is CANON frame;
+further rungs stay UNVERIFIED until their own round-trip proof.
+Bilateral: this memory-wiki pattern is shared acer ↔ liris via GitHub.
+E=0 — docs-only note; nothing fires, no runtime mutation.
+
 ## License
 
 MIT - see [LICENSE](LICENSE).
