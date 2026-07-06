@@ -1,0 +1,21 @@
+{
+  "id": "AI-MEMORY-UPSTREAM-SYNC-ASOLARIA-SATELLITE-2026-07-06",
+  "generated_at_utc": "2026-07-06T13:44:09Z",
+  "repo": "JesseBrown1980/ai-memory",
+  "branch": "codex/sync-upstream-asolaria-receipt-20260706",
+  "fork_head_before_sync": "ce41f47a48af7019b3fa8e474856a8b93bc42a5a",
+  "upstream_head": "2819d6ea89ec6bfd1607923521929a3a1800e4f4",
+  "merge_base": "7cd18f20d62e7d9652249722047b3b38d1b4633e",
+  "sync_merge_commit": "fa60fbad2d0ef8eb07790db62016604aab2d2c24",
+  "boundary": "Asolaria satellite-fork note; not upstream project canon for akitaonrails/ai-memory; E=0 docs-only.",
+  "changed_local_scope": [
+    "README.md",
+    ".gitattributes",
+    "ASOLARIA-RECEIPTS/upstream-sync-asolaria-satellite-20260706"
+  ],
+  "upstream_sync_scope": "whole upstream/main merge, not partial subtree copy",
+  "classification": "READ_REPORTED_DIRECTION_OVERLAY_RECEIPTED_SYNC_BRANCH",
+  "readme_sha256_after_boundary": "4ea84103926c2acf3a7c358f7f5bac5e84c10e53b0a28053a79639219f2bc178",
+  "hbi_semantics": "identity receipt for bounded Asolaria satellite note after upstream sync",
+  "hbp_semantics": "proof packet for upstream sync branch and Asolaria boundary"
+}

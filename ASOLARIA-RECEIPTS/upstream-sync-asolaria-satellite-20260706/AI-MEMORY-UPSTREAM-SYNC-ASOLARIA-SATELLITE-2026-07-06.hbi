@@ -1,0 +1,7 @@
+HBI|id=AI-MEMORY-UPSTREAM-SYNC-ASOLARIA-SATELLITE-2026-07-06
+HBI|identity=JesseBrown1980/ai-memory@codex/sync-upstream-asolaria-receipt-20260706
+HBI|base=ce41f47a48af7019b3fa8e474856a8b93bc42a5a
+HBI|absorbed_upstream=2819d6ea89ec6bfd1607923521929a3a1800e4f4
+HBI|merge_base=7cd18f20d62e7d9652249722047b3b38d1b4633e
+HBI|boundary_sha256=4ea84103926c2acf3a7c358f7f5bac5e84c10e53b0a28053a79639219f2bc178
+HBI|semantics=bounded satellite-fork identity after upstream sync

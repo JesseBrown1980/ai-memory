@@ -629,6 +629,8 @@ diagram, crate breakdown, schema notes, and invariants.
 
 ## Prism/Comb 0-loss (2026-07-01) — Asolaria satellite note
 
+Boundary: this is an Asolaria satellite-fork note carried by JesseBrown1980/ai-memory; it is not upstream project canon for akitaonrails/ai-memory. It remains E=0 docs-only unless a future receipt says otherwise.
+
 Memory recall here is **referential naming, not compression**: a
 `memory_query` hit is a coordinate against a store that holds the full
 content, so `H(memory | store) = 0` — the name relocates entropy and
