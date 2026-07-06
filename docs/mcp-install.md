@@ -19,29 +19,72 @@
 This page documents how to register ai-memory as an MCP server with
 agent CLIs beyond the README quick start.
 
-Claude Code, OpenAI Codex, Cursor, Gemini CLI, OpenClaw, OpenCode, and
+Claude Code, OpenAI Codex, Cursor, Gemini CLI, Antigravity CLI, Grok Build CLI, OpenClaw, OpenCode, and
 OMP have automatic capture integrations (shell/PowerShell hooks for
-Claude Code / Codex / Cursor / Gemini CLI, TypeScript plugin/extension
+Claude Code / Codex / Cursor / Gemini CLI / Antigravity CLI / Grok Build CLI, TypeScript plugin/extension
 files for OpenClaw / OpenCode / OMP) and are covered in the
-[main README](../README.md#quick-start).
+[main README](../README.md#quick-start). On native Windows, Claude Code uses
+Git Bash `.sh` hooks rather than the PowerShell default used by other
+script-hook agents. Grok captures lifecycle events, but it ignores
+SessionStart stdout, so ai-memory does not auto-inject handoffs for Grok.
 
-Claude Desktop is **MCP-only** here: it exposes long-term memory to its
-LLM via ai-memory's MCP tools (`memory_query`, `memory_recent`,
-`memory_handoff_accept`, etc.), but it does not auto-capture session
-events into ai-memory's `/hook` endpoint. The trade-off:
+Claude Desktop and VS Code Copilot are **MCP-only** here: they expose
+long-term memory to their LLMs via ai-memory's MCP tools
+(`memory_query`, `memory_recent`, `memory_handoff_accept`, etc.), but
+they do not auto-capture session events into ai-memory's `/hook`
+endpoint. The trade-off:
 
 | | What you get | What you don't get |
 |---|---|---|
-| **MCP only** | LLM can query the wiki, accept handoffs, run memory_consolidate | No automatic session-end summaries; no auto-handoff at session boundaries |
+| **MCP only** | LLM can query the wiki, accept handoffs, run memory_consolidate, and run `memory_auto_improve` learning reviews | No automatic session-end summaries; no auto-handoff at session boundaries |
 | **MCP + hooks** | All of the above *plus* every prompt/tool-call captured automatically; handoffs surface at SessionStart with no human prompting | - |
 
 For MCP-only use, you can still cover the session-boundary gap by asking
 the LLM to call `memory_handoff_begin` manually before quitting.
 
+For proactive tool use in MCP-capable clients that read project instructions,
+also install the managed routing package from
+[`docs/usage.md`](usage.md#install-the-routing-snippet-and-agent-skills). The
+slim instruction block stays in the agent rules file, while supported Agent
+Skills carry the detailed ai-memory tool-routing guidance.
+
+## Custom lifecycle bridges
+
+Built-in integrations should use `ai-memory install-hooks` rather than
+calling `/hook` directly. For a third-party bridge that has its own
+lifecycle vocabulary, keep the core `event` query param on one of
+ai-memory's canonical events when possible:
+
+```bash
+curl -X POST \
+  'http://127.0.0.1:49374/hook?event=user-prompt&agent=other' \
+  -H 'content-type: application/json' \
+  -d '{"session_id":"sess-123","cwd":"/repo","prompt":"Fix auth"}'
+```
+
+If the source event has no canonical equivalent, opt in to extension
+metadata instead of asking ai-memory to expand its stored event enum:
+
+```bash
+curl -X POST \
+  'http://127.0.0.1:49374/hook?event=lead.contact&agent=other&extension=fstech' \
+  -H 'content-type: application/json' \
+  -d '{"session_id":"sess-123","title":"Lead contacted","message":"Lead Maria requested a proposal"}'
+```
+
+With `extension=<namespace>`, unknown events are still stored as the
+canonical `other` observation kind, but ai-memory also preserves the
+validated source event. You may pass `source_event=<name>` explicitly;
+otherwise an unknown `event` value becomes the source event. Both tokens
+must be ASCII letters, digits, `.`, `_`, `-`, or `:`; namespaces are
+limited to 64 bytes and source-event names to 128 bytes. Unknown events
+without `extension` intentionally collapse to `other` with no source
+metadata.
+
 > **One-shot tip:** every snippet below is also reachable from the
 > CLI:
 > ```bash
-> ai-memory install-mcp --client gemini-cli   # or cursor / claude-desktop / openclaw / pi|omp
+> ai-memory install-mcp --client gemini-cli   # or cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / vscode-copilot
 > ```
 
 ---
@@ -75,6 +118,90 @@ the LLM to call `memory_handoff_begin` manually before quitting.
 - Cursor watches `hooks.json` on save. For MCP config changes, restart
   Cursor or toggle the server off+on in **Settings → MCP**.
 - Sources: <https://cursor.com/docs/mcp>, <https://cursor.com/docs/hooks.md>
+
+---
+
+## VS Code GitHub Copilot
+
+**Status:** ✅ MCP supported (workspace-default). ❌ No lifecycle hooks
+(Copilot's agent mode does not expose `PreToolUse` / `PostToolUse` /
+`SessionStart` yet, so ai-memory's automatic capture is not active in
+VS Code — call `memory_query`, `memory_write_page`, etc. from chat).
+
+**Config file:**
+- Workspace (recommended): `.vscode/mcp.json` in the repo root. Matches
+  ai-memory's per-cwd auto-scoping.
+- User profile: run **MCP: Open User Configuration** in VS Code and use
+  the `mcp.json` file it opens. The exact path is platform- and
+  profile-specific; pass it to `--config-file` if you want ai-memory to
+  write that file directly.
+
+**Schema (verified against VS Code's MCP reference):** top-level key is
+`servers` (NOT `mcpServers`). HTTP endpoints use `type: "http"` and the
+`url` field; the bearer token goes into an inline `headers` object.
+
+```json
+{
+  "servers": {
+    "ai-memory": {
+      "type": "http",
+      "url": "http://127.0.0.1:49374/mcp"
+    }
+  }
+}
+```
+
+**With a bearer token** (rendered when `--auth-token` is passed):
+
+```json
+{
+  "servers": {
+    "ai-memory": {
+      "type": "http",
+      "url": "http://127.0.0.1:49374/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+```
+
+**Install command:**
+
+```bash
+# Print the snippet:
+ai-memory install-mcp --client vscode-copilot
+
+# Or write .vscode/mcp.json in the current workspace directly:
+ai-memory install-mcp --client vscode-copilot --apply
+
+# Or write the user-profile mcp.json opened by VS Code directly:
+ai-memory install-mcp --client vscode-copilot \
+  --config-file /path/to/vscode-profile/mcp.json --apply
+```
+
+Aliases: `copilot`, `github-copilot`.
+
+**Gotchas:**
+- The top-level key must be `servers`. The `mcpServers` form (used by
+  Claude Code / Cursor / Gemini CLI) is silently ignored by VS Code.
+- After editing, open the MCP view in the Extensions sidebar and start
+  the server (or use **MCP: Show installed servers**). VS Code does not
+  auto-reload `.vscode/mcp.json` while the window is focused on another
+  tab.
+- Copilot Enterprise behaves the same as Copilot Individual/Business
+  for MCP — your org may restrict which MCP servers Copilot is allowed
+  to call; check **Settings → Copilot → MCP servers** if the server
+  shows as blocked.
+- Lifecycle hooks aren't possible until VS Code Copilot adds an agent
+  hook surface. Until then, the auto-handoff flow that other agents
+  enjoy (SessionStart auto-fetches a "where you left off" block) does
+  not run here — ask the agent to call `memory_handoff_accept`
+  manually if you want it.
+- Sources:
+  <https://code.visualstudio.com/docs/copilot/customization/mcp-servers>,
+  <https://code.visualstudio.com/docs/agents/reference/mcp-configuration>
 
 ---
 
@@ -166,6 +293,106 @@ capture path; `SessionStart` also fetches pending handoffs.
 
 ---
 
+## Antigravity CLI (`agy`)
+
+**Status:** ✅ MCP supported. ✅ Lifecycle hooks supported via
+`ai-memory install-hooks --agent antigravity-cli --apply`.
+
+**Config file (MCP):** `~/.gemini/antigravity-cli/mcp_config.json`
+
+Antigravity CLI is the successor to Gemini CLI, built in Go with
+parallel subagent support. It uses a separate `mcp_config.json`
+(instead of Gemini CLI's combined `settings.json`) and uses
+`serverUrl` (not `httpUrl`) for streamable-HTTP endpoints.
+
+```bash
+# One-shot via CLI:
+ai-memory install-mcp --client antigravity-cli
+```
+
+The rendered snippet writes to `mcp_config.json` under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "ai-memory": {
+      "serverUrl": "http://127.0.0.1:49374/mcp",
+      "timeout": 5000
+    }
+  }
+}
+```
+
+**Config file (hooks):** `~/.gemini/config/hooks.json`
+
+Antigravity CLI uses a named-groups hook format. Each top-level key
+is a hook group name; inside, event arrays map to handlers. Tool
+events (`PreToolUse`, `PostToolUse`) use nested shape with matcher;
+lifecycle events (`PreInvocation`, `Stop`) use flat shape.
+
+```bash
+# One-shot via CLI:
+ai-memory install-hooks --agent antigravity-cli --apply
+```
+
+The rendered hooks config looks like:
+
+```json
+{
+  "ai-memory": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "AI_MEMORY_HOOK_URL=http://127.0.0.1:49374 /path/to/session-start.sh"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AI_MEMORY_HOOK_URL=http://127.0.0.1:49374 /path/to/pre-tool-use.sh"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AI_MEMORY_HOOK_URL=http://127.0.0.1:49374 /path/to/post-tool-use.sh"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "AI_MEMORY_HOOK_URL=http://127.0.0.1:49374 /path/to/stop.sh"
+      }
+    ]
+  }
+}
+```
+
+**Gotchas:**
+- Antigravity CLI uses `serverUrl` for HTTP MCP endpoints, not `url`
+  or `httpUrl`. The `--apply` flag writes the correct key.
+- Hook scripts are staged under `~/.local/share/ai-memory/hooks/antigravity-cli/`.
+- The `PreInvocation` event fires before each model call (not just at
+  session start). ai-memory uses it as the closest equivalent to Gemini
+  CLI's `SessionStart`; when a pending handoff exists, the hook injects
+  it via Antigravity's `injectSteps[].ephemeralMessage` output.
+- Antigravity CLI does not expose a true session-end hook. `Stop` records
+  a stop observation only; call `memory_handoff_begin` before quitting when
+  you need the next agent to receive a handoff.
+- Source: <https://antigravity.google/docs/hooks>
+
+---
+
 ## OpenClaw
 
 **Status:** ✅ MCP supported. ✅ Lifecycle hooks supported via a native
@@ -209,18 +436,17 @@ OpenClaw distinguishes transports explicitly. Use
 
 ## Oh My Pi / OMP
 
-**Status:** ✅ MCP supported via `install-mcp --client pi` or
-`--client omp`. ✅ Lifecycle capture supported via
-`ai-memory install-hooks --agent omp --apply` or `--agent pi --apply`.
+**Status:** ✅ MCP supported via `install-mcp --client omp` (or
+`--client oh-my-pi`). ✅ Lifecycle capture supported via
+`ai-memory install-hooks --agent omp --apply` (or `--agent oh-my-pi`).
 
 **Config file:**
 - User: `~/.omp/agent/mcp.json`
 - Project: `.omp/mcp.json`
 
 The current Oh My Pi package exposes the `omp` binary and native
-`.omp` config directories. The ai-memory CLI accepts `--client pi` /
-`--client omp` for MCP and `--agent omp` / `--agent pi` for lifecycle
-capture; they are aliases for this same integration surface.
+`.omp` config directories. Use `omp` (or `oh-my-pi`) for this integration;
+real `pi` is recognized separately and uses the generated bridge extension below.
 
 ```json
 {
@@ -238,8 +464,7 @@ capture; they are aliases for this same integration surface.
 
 ```bash
 ai-memory install-hooks --agent omp --apply
-# or:
-ai-memory install-hooks --agent pi --apply
+# or: ai-memory install-hooks --agent oh-my-pi --apply
 ```
 
 This writes `~/.omp/agent/extensions/ai-memory.ts`, which OMP discovers
@@ -251,6 +476,25 @@ installing or changing the file.
   used for context injection.
 - The extension uses OMP lifecycle events for prompt/tool capture and
   `before_agent_start` to inject pending ai-memory handoffs.
+
+## Pi
+
+**Status:** ✅ MCP and lifecycle capture supported via generated bridge
+extension. Pi has no native `mcp.json`; use `install-hooks --agent pi --apply`
+to write `~/.pi/agent/extensions/ai-memory.ts`.
+
+```bash
+ai-memory install-hooks --agent pi --apply
+```
+
+The generated extension posts lifecycle events to `/hook`, fetches pending
+handoffs in `before_agent_start`, initializes ai-memory's HTTP `/mcp` endpoint,
+lists tools, and registers each one with `pi.registerTool`. `install-mcp
+--client pi` intentionally prints this bridge guidance instead of writing an
+ignored `~/.pi/agent/mcp.json`.
+
+OMP / Oh My Pi remains separate: use `--client omp` / `--agent omp` (or
+`oh-my-pi`) for `.omp` paths.
 
 ---
 
@@ -266,10 +510,19 @@ You: List the MCP tools you can call. Use one of them to check
 
 Model (any client): I can call: memory_query, memory_recent,
      memory_status, memory_briefing, memory_explore,
-     memory_handoff_accept, memory_handoff_begin, memory_consolidate,
+     memory_handoff_accept, memory_handoff_begin, memory_handoff_cancel,
+     memory_consolidate, memory_auto_improve, memory_write_page, memory_read_page, memory_delete_page,
      memory_lint, memory_forget_sweep, memory_install_self_routing.
      memory_status reports: 0 pages, 0 observations, 0 sessions.
 ```
+
+If the model sees the tools but does not call them proactively, refresh the
+managed routing package. The `memory_install_self_routing` tool is read-only:
+it returns the slim markered instruction block, marker strings, agent filename
+hints, managed skill payloads (`name`, `description`, `relative_path`,
+`content`), project/global target hints for `.claude/skills` and
+`.agents/skills`, and overwrite guidance. Agents should use their own file
+editing tools to write those artifacts while preserving unrelated user content.
 
 If the model doesn't see any of those tools, the MCP registration
 isn't being picked up. Check:
@@ -300,8 +553,20 @@ that *starts* the next one - to play nicely with ai-memory:
 
 | Side | What's needed | Covered by |
 |---|---|---|
-| **Ending side** | The agent must create a handoff, either through a true session-end hook or by calling `memory_handoff_begin`. | Built-in for Claude Code, Codex, Cursor, Gemini CLI, OpenClaw, and OMP. OpenCode has no true session-end event, so ask it to call `memory_handoff_begin` before quitting when you need a handoff. |
-| **Starting side** | Either (a) the session-start/plugin path injects the handoff via `/handoff`, OR (b) the model proactively calls `memory_handoff_accept` on first turn. | (a) is built-in for Claude Code / Codex / Cursor / Gemini CLI / OpenClaw / OpenCode / OMP. (b) works for any MCP-capable client if you nudge the model - see [the routing snippet](usage.md#install-the-routing-snippet). |
+| **Ending side** | The agent must create a handoff, either through a true session-end hook, the supported Codex manual finalizer, or by calling `memory_handoff_begin`. | Built-in automatically for Claude Code, Cursor, Gemini CLI, Grok Build CLI, OpenClaw, OpenCode, and OMP. Codex has no reliable true session-end event, so run `ai-memory finalize-session` when you need the final summary/handoff/auto-improve eligibility. Antigravity CLI has no true session-end event in the current integration, so ask it to call `memory_handoff_begin` before quitting when you need a handoff. |
+| **Starting side** | Either (a) the session-start/plugin path injects the handoff via `/handoff`, OR (b) the model proactively calls `memory_handoff_accept` on first turn. | (a) is built-in for Claude Code / Codex / Cursor / Gemini CLI / Antigravity CLI / OpenClaw / OpenCode / OMP. Grok is explicitly excluded because it ignores SessionStart stdout; use (b). (b) works for any MCP-capable client if you nudge the model - see [the managed routing package](usage.md#install-the-routing-snippet-and-agent-skills). |
+
+OpenCode uses its official `session.deleted` plugin event for true session-end
+delivery. Its generated plugin also sends a deduped best-effort close for any
+still-active sessions from `dispose` during normal plugin teardown; abrupt
+process exits can still lose that fallback, so `session.deleted` remains the
+primary close path.
+
+Codex `Stop` is not a session end. The Codex hook install intentionally omits
+`SessionEnd`; `ai-memory finalize-session` finds the latest open Codex session
+for the current workspace/project and posts a synthetic `session-end` event
+through the same server path as real hook clients. Use `--all` only when you
+want to close every matching open Codex session in that scope.
 
 So a typical mixed workflow looks like:
 

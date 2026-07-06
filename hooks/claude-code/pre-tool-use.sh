@@ -2,8 +2,8 @@
 # Claude Code pre-tool-use hook.
 # Forwards the event JSON to the ai-memory server, fire-and-forget.
 # Walks up from the payload's cwd for a .ai-memory.toml marker file;
-# if found, appends `&workspace=X&project=Y` to the URL so the server
-# routes the event to the declared workspace/project pair instead of
+# if found, appends marker query params to the URL so the server
+# applies the declared workspace/project/strategy instead of
 # bucketing by basename(cwd) under the default workspace.
 # At runtime (after `install-hooks --apply`) `_lib.sh` is staged
 # alongside this script. From the source tree it lives one dir up.
@@ -18,4 +18,10 @@ QS=$(ai_memory_marker_qs "$CWD")
 
 printf '%s' "$PAYLOAD" \
     | ai_memory_post_hook "$SERVER/hook?event=pre-tool-use&agent=claude-code${QS}" >/dev/null 2>&1 || true
+# Acknowledge to Claude Code with an empty JSON object. This hook only
+# POSTs (fire-and-forget) and injects no context; without "{" on stdout
+# Claude Code treats the (empty) output as plain text and logs
+# "Hook output does not start with {, treating as plain text" on every
+# tool call. Emitting {} keeps the debug log clean.
+printf '{}\n'
 exit 0

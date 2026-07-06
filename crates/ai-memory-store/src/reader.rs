@@ -11,18 +11,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ai_memory_core::{
-    AgentKind, Handoff, HandoffId, HandoffState, Observation, ObservationId, ObservationKind,
-    PageId, PagePath, ProjectId, SessionId, WorkspaceId,
+    AgentKind, AutoImproveProposalId, AutoImproveRunId, Handoff, HandoffId, HandoffState,
+    Observation, ObservationId, ObservationKind, PageId, PagePath, ProjectId, SessionId, User,
+    UserId, WorkspaceId,
 };
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
+use uuid::Uuid;
 // `ai_memory_core::Tier` is referenced via fully-qualified path inside the
 // DecayCandidate struct definition above to avoid a top-level import
 // for a single use-site.
 
+use crate::auto_improve::{
+    AutoImproveProposalDetail, AutoImproveProposalEvent, AutoImproveProposalStatus,
+    AutoImproveProposalSummary, AutoImproveRejectionSummary, AutoImproveTelemetryAggregate,
+    AutoImproveTelemetryCount, bytes32, opt_bytes32, summary_from_row, to_sql_err,
+};
 use crate::error::{StoreError, StoreResult};
+use crate::fts_query::prepare_fts5_query;
+use crate::users::TOKEN_HASH_LEN;
 
 /// One hit returned by [`ReaderPool::search_pages`].
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +47,58 @@ pub struct PageHit {
     pub snippet: String,
     /// FTS5 rank score (lower is better — closer to query terms).
     pub rank: f64,
+}
+
+/// Completed session selected for scheduled auto-improvement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoImproveCandidateSession {
+    /// Session id.
+    pub session_id: SessionId,
+    /// Session `ended_at` timestamp in Unix microseconds.
+    pub ended_at: i64,
+}
+
+/// Open session selected for manual finalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenSession {
+    /// Session id.
+    pub session_id: SessionId,
+    /// Captured session cwd, if available.
+    pub cwd: Option<String>,
+}
+
+/// How a `SessionEnd` event should treat its target session — see
+/// [`ReaderPool::session_end_disposition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEndDisposition {
+    /// The session is open in the resolved scope/agent: run the normal end
+    /// path.
+    Open,
+    /// Missing, cross-scope, cross-agent, or already ended with no
+    /// observations after `ended_at`: a duplicate or stale end — drop it.
+    DropStale,
+    /// Already ended, but observations arrived after `ended_at`: the agent
+    /// resumed the session under the same id — run the full end path again
+    /// so the resumed work reaches the compiled page (issue #152).
+    ReEndWithNewWork,
+}
+
+/// The latest version of a page's stored content, used as a DB-backed
+/// fallback when the on-disk markdown read fails (index/disk skew). The
+/// markdown file is the source of truth, but the store keeps a faithful copy
+/// written in the same transaction, so serving it is safe.
+#[derive(Debug, Clone)]
+pub struct StoredPageBody {
+    /// Page title as stored in the DB.
+    pub title: String,
+    /// Page body (markdown without frontmatter).
+    pub body: String,
+    /// Raw `frontmatter_json` TEXT column (parse at the call site).
+    pub frontmatter_json: String,
+    /// Memory tier stored on the latest page row.
+    pub tier: String,
+    /// Whether the latest page row is pinned.
+    pub pinned: bool,
 }
 
 /// Search hit with workspace/project names, used by the web UI to avoid
@@ -88,6 +150,122 @@ pub struct StatusCounts {
     pub sessions: u64,
     /// Total observations across all sessions.
     pub observations: u64,
+}
+
+/// One likely cross-project contamination finding from
+/// [`ReaderPool::audit_contamination`]. Advisory only — it flags STRUCTURAL
+/// mislandings (an entity whose identity disagrees with the bucket it landed
+/// in). Purely semantic contamination (a page whose topic belongs elsewhere
+/// with no cwd/session anomaly) is not detectable structurally.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContaminationFinding {
+    /// Heuristic that fired: `session_wrong_bucket` | `observation_session_drift`.
+    pub check: &'static str,
+    /// Confidence — `high` for both structural checks.
+    pub confidence: &'static str,
+    /// Entity kind: `session` | `observation`.
+    pub entity_kind: &'static str,
+    /// Entity id (lowercase hex of the 16-byte UUID).
+    pub entity_id: String,
+    /// Workspace name the entity actually landed in.
+    pub landed_workspace: String,
+    /// Project name the entity actually landed in.
+    pub landed_project: String,
+    /// Project the evidence says it belongs to (resolved cwd project for CHECK A,
+    /// the owning session's project for CHECK B).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_project: Option<String>,
+    /// Originating session cwd — the prefix-resolution evidence (CHECK A).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Owning session id (lowercase hex) — the drift evidence (CHECK B).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// Per-check counts for an [`ReaderPool::audit_contamination`] run.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ContaminationSummary {
+    /// Sessions whose cwd prefix-resolves to a different project (CHECK A).
+    pub sessions_misbucketed: usize,
+    /// Observations whose project disagrees with their session (CHECK B).
+    pub observations_drifted: usize,
+}
+
+/// Result of [`ReaderPool::audit_contamination`] — advisory, never mutates.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ContaminationReport {
+    /// Per-check counts.
+    pub summary: ContaminationSummary,
+    /// Individual findings.
+    pub findings: Vec<ContaminationFinding>,
+}
+
+/// Counts that must all be zero before `ai-memory reindex` rebuilds the
+/// derived SQLite store from wiki files.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReindexTargetStatus {
+    /// Workspace rows already present in SQLite.
+    pub workspaces: u64,
+    /// Project rows already present in SQLite.
+    pub projects: u64,
+    /// Page rows, including superseded versions.
+    pub pages: u64,
+    /// Link rows derived from latest page bodies.
+    pub links: u64,
+    /// Stored embedding rows derived from latest pages.
+    pub page_embeddings: u64,
+    /// Session rows. These are DB-only episodic state and are not rebuilt.
+    pub sessions: u64,
+    /// Observation rows. These are DB-only episodic state and are not rebuilt.
+    pub observations: u64,
+    /// Handoff rows. These are DB-only episodic state and are not rebuilt.
+    pub handoffs: u64,
+    /// User rows and token hashes. These are DB-only state and are not rebuilt.
+    pub users: u64,
+    /// Audit rows. These are DB-only state and are not rebuilt.
+    pub audit_log: u64,
+}
+
+impl ReindexTargetStatus {
+    /// True when the store has no user data or derived rows.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.workspaces == 0
+            && self.projects == 0
+            && self.pages == 0
+            && self.links == 0
+            && self.page_embeddings == 0
+            && self.sessions == 0
+            && self.observations == 0
+            && self.handoffs == 0
+            && self.users == 0
+            && self.audit_log == 0
+    }
+
+    /// Render a compact list of non-zero counters for operator errors.
+    #[must_use]
+    pub fn nonzero_summary(&self) -> String {
+        let mut parts = Vec::new();
+        macro_rules! push_nonzero {
+            ($field:ident) => {
+                if self.$field != 0 {
+                    parts.push(format!("{}={}", stringify!($field), self.$field));
+                }
+            };
+        }
+        push_nonzero!(workspaces);
+        push_nonzero!(projects);
+        push_nonzero!(pages);
+        push_nonzero!(links);
+        push_nonzero!(page_embeddings);
+        push_nonzero!(sessions);
+        push_nonzero!(observations);
+        push_nonzero!(handoffs);
+        push_nonzero!(users);
+        push_nonzero!(audit_log);
+        parts.join(", ")
+    }
 }
 
 /// Derived-index health counters surfaced by admin status.
@@ -171,6 +349,13 @@ pub struct BriefingSnapshot {
     pub slots: Vec<BriefingPage>,
     /// Top-N most-recently-updated `is_latest = 1` pages.
     pub recent_pages: Vec<BriefingPage>,
+    /// Distinct other projects whose pages link INTO this project (who
+    /// depends on us). Project-scoped briefings only; `0` for
+    /// workspace/global snapshots.
+    pub cross_project_dependents: u64,
+    /// Distinct other projects this project's pages link OUT to (what we
+    /// depend on). Project-scoped briefings only; `0` otherwise.
+    pub cross_project_dependencies: u64,
 }
 
 /// Trimmed page view for the briefing — path, title, kind, updated_at
@@ -203,6 +388,49 @@ pub struct ProjectSummary {
     pub last_updated: Option<String>,
 }
 
+/// One workspace scope with the id + name needed to write its
+/// self-describing `_meta.md` manifest. Returned by
+/// [`ReaderPool::list_all_workspace_scopes`].
+#[derive(Debug, Clone)]
+pub struct WorkspaceScopeRow {
+    /// Workspace id — matches the level-1 wiki directory name.
+    pub workspace_id: WorkspaceId,
+    /// Human-readable workspace name.
+    pub workspace_name: String,
+}
+
+/// One `(workspace, project)` scope with the ids + repo_path needed to write
+/// its self-describing `_meta.md` manifest. Returned by
+/// [`ReaderPool::list_all_scopes`]; consumed by `Wiki::backfill_scope_manifests`.
+#[derive(Debug, Clone)]
+pub struct ScopeRow {
+    /// Workspace id — matches the level-1 wiki directory name.
+    pub workspace_id: WorkspaceId,
+    /// Human-readable workspace name.
+    pub workspace_name: String,
+    /// Project id — matches the level-2 wiki directory name.
+    pub project_id: ProjectId,
+    /// Human-readable project name.
+    pub project_name: String,
+    /// Filesystem path the project's cwd-based routing resolves to, if any.
+    pub repo_path: Option<String>,
+}
+
+/// One row per workspace with aggregate stats.
+/// Returned by [`ReaderPool::list_workspaces_with_stats`].
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceSummary {
+    /// Name of the workspace.
+    pub workspace_name: String,
+    /// Number of projects in this workspace.
+    pub project_count: u64,
+    /// Number of `is_latest = 1` pages across the workspace.
+    pub page_count: u64,
+    /// ISO-8601 timestamp of the newest `updated_at`, or `None` when
+    /// the workspace has no pages yet.
+    pub last_updated: Option<String>,
+}
+
 /// Page summary for tree-view rendering (no body).
 /// Returned by [`ReaderPool::list_pages`].
 #[derive(Debug, Clone, Serialize)]
@@ -217,6 +445,27 @@ pub struct PageSummary {
     pub tier: String,
     /// ISO-8601 timestamp of last update.
     pub updated_at: String,
+}
+
+/// Page author surfaced alongside read responses (P1.7).
+/// JOINed from the `users` table when `pages.author_id IS NOT NULL`;
+/// `None` for anonymous + root writes (where attribution lives only in
+/// the on-disk frontmatter `last_modified_by` block from P1.6).
+///
+/// Repeated here rather than reused from `ai_memory_core::User` because
+/// the response shape intentionally omits internal fields (id,
+/// created_at, last_seen_at, token_expired_at) — only the human-facing
+/// identity is part of the API contract.
+#[derive(Debug, Clone, Serialize)]
+pub struct PageAuthor {
+    /// Stable username (the attribution key recorded on writes).
+    pub username: String,
+    /// Optional display name (`Alice Smith`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional email surfaced alongside the username in UIs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 /// Full page metadata for the page-view template.
@@ -247,6 +496,105 @@ pub struct PageMeta {
     pub updated_at: String,
     /// Path of the page this one supersedes, if any.
     pub supersedes: Option<String>,
+    /// Multi-user attribution (P1.7). `None` for pre-multi-user pages
+    /// and for root / anonymous writes (where `pages.author_id IS
+    /// NULL`); `Some` when JOIN resolves a `users` row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<PageAuthor>,
+}
+
+/// One resolved cross-project edge (a link whose endpoints live in
+/// different projects). The `/api/v1/graph` endpoint returns these; the UI
+/// builds nodes from the endpoints and can aggregate to a project graph.
+#[derive(Debug, Clone, Serialize)]
+pub struct CrossProjectEdge {
+    /// Source page workspace.
+    pub from_workspace: String,
+    /// Source page project.
+    pub from_project: String,
+    /// Source page path.
+    pub from_path: String,
+    /// Target page workspace.
+    pub to_workspace: String,
+    /// Target page project.
+    pub to_project: String,
+    /// Target page path.
+    pub to_path: String,
+}
+
+/// An unresolved cross-project link — a declared dependency on another
+/// project's page that does not resolve. Surfaced by `memory_lint`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DanglingCrossLink {
+    /// Path of the page that authored the link (in the queried project).
+    pub from_path: String,
+    /// Target workspace name (`None` = the source page's own workspace).
+    pub workspace: Option<String>,
+    /// Target project name.
+    pub project: String,
+    /// Target page path within that project.
+    pub path: String,
+    /// Whether the named target project exists at all. `false` →
+    /// likely a typo / wrong name; `true` → the page is missing or was
+    /// renamed/deleted in an existing project (a broken dependency).
+    pub project_exists: bool,
+}
+
+/// A page related to another through the link graph — used by the
+/// page-view "references / referenced by" panel. Body is omitted; just
+/// enough to render a clickable row.
+#[derive(Debug, Clone, Serialize)]
+pub struct RelatedPage {
+    /// Relative wiki path of the related page.
+    pub path: String,
+    /// Title of the related page.
+    pub title: String,
+    /// Semantic kind of the related page.
+    pub kind: String,
+    /// Workspace the related page lives in. Lets a backlink from another
+    /// project be labelled / navigated (the cross-project dependency signal).
+    pub workspace: String,
+    /// Project the related page lives in.
+    pub project: String,
+}
+
+/// Resolved outgoing links and incoming back-links for one page.
+/// Returned by [`ReaderPool::page_links`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PageLinks {
+    /// Latest pages this page references (resolved outgoing links).
+    pub links: Vec<RelatedPage>,
+    /// Latest pages that reference this page (incoming back-links).
+    pub backlinks: Vec<RelatedPage>,
+}
+
+/// One page flagged by a workspace health check, with enough identity to
+/// render a clickable drill-down row across projects.
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthPage {
+    /// Workspace name.
+    pub workspace: String,
+    /// Project name within the workspace.
+    pub project: String,
+    /// Relative wiki path.
+    pub path: String,
+    /// Page title.
+    pub title: String,
+    /// Semantic kind.
+    pub kind: String,
+}
+
+/// Drill-down lists backing the workspace "memory health" counters.
+/// Each list is capped; the headline counts stay authoritative.
+/// Returned by [`ReaderPool::health_detail_for_workspace`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HealthDetail {
+    /// Episodic latest pages untouched for over 30 days.
+    pub stale: Vec<HealthPage>,
+    /// Latest pages sharing a title with at least one other page.
+    pub duplicates: Vec<HealthPage>,
+    /// Latest pages with no incoming or outgoing links.
+    pub orphans: Vec<HealthPage>,
 }
 
 /// Cheap, cloneable read-only connection pool handle.
@@ -308,7 +656,10 @@ impl ReaderPool {
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn search_pages(&self, query: String, limit: usize) -> StoreResult<Vec<PageHit>> {
-        let query = normalize_fts_query(&query);
+        let fts_query = normalize_fts_query(&query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT pages.id, pages.path, pages.title, \
@@ -321,7 +672,7 @@ impl ReaderPool {
                  LIMIT ?2",
             )?;
             #[allow(clippy::cast_possible_wrap)]
-            let rows = stmt.query_map(params![query, limit as i64], |row| {
+            let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
                 let id_bytes: Vec<u8> = row.get(0)?;
                 let path: String = row.get(1)?;
                 let title: String = row.get(2)?;
@@ -357,7 +708,10 @@ impl ReaderPool {
         query: String,
         limit: usize,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
-        let query = normalize_fts_query(&query);
+        let fts_query = normalize_fts_query(&query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
@@ -372,7 +726,7 @@ impl ReaderPool {
                  LIMIT ?2",
             )?;
             #[allow(clippy::cast_possible_wrap)]
-            let rows = stmt.query_map(params![query, limit as i64], |row| {
+            let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
                 let workspace_name: String = row.get(0)?;
                 let project_name: String = row.get(1)?;
                 let path: String = row.get(2)?;
@@ -410,7 +764,10 @@ impl ReaderPool {
         query: String,
         limit: usize,
     ) -> StoreResult<Vec<PageHit>> {
-        let query = normalize_fts_query(&query);
+        let fts_query = normalize_fts_query(&query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT pages.id, pages.path, pages.title, \
@@ -428,7 +785,7 @@ impl ReaderPool {
             #[allow(clippy::cast_possible_wrap)]
             let rows = stmt.query_map(
                 params![
-                    query,
+                    fts_query,
                     workspace_id.as_bytes(),
                     project_id.as_bytes(),
                     limit as i64
@@ -470,7 +827,10 @@ impl ReaderPool {
         query: String,
         limit: usize,
     ) -> StoreResult<Vec<ObservationHit>> {
-        let query = normalize_fts_query(&query);
+        let fts_query = normalize_fts_query(&query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT observations.id, observations.session_id, observations.kind, \
@@ -488,7 +848,7 @@ impl ReaderPool {
             #[allow(clippy::cast_possible_wrap)]
             let rows = stmt.query_map(
                 params![
-                    query,
+                    fts_query,
                     workspace_id.as_bytes(),
                     project_id.as_bytes(),
                     limit as i64,
@@ -633,8 +993,8 @@ impl ReaderPool {
     ) -> StoreResult<Vec<Observation>> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, session_id, workspace_id, project_id, kind, title, body, \
-                        importance, created_at \
+                "SELECT id, session_id, workspace_id, project_id, kind, extension, source_event, \
+                        title, body, importance, created_at \
                  FROM observations \
                  WHERE session_id = ?1 \
                  ORDER BY created_at ASC",
@@ -643,6 +1003,216 @@ impl ReaderPool {
             let mut out = Vec::new();
             for r in rows {
                 out.push(r??);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Return the latest completed session for a project.
+    ///
+    /// Used by read-only review tools that need a natural default when the user
+    /// asks what the project just learned without naming a session id.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_completed_session_for_project(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Option<SessionId>> {
+        self.with_conn(move |conn| {
+            let row_opt: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT id FROM sessions \
+                     WHERE workspace_id = ?1 AND project_id = ?2 AND ended_at IS NOT NULL \
+                     ORDER BY ended_at DESC, started_at DESC LIMIT 1",
+                    params![workspace_id.as_bytes(), project_id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            row_opt
+                .map(|bytes| SessionId::from_slice(&bytes).map_err(StoreError::from))
+                .transpose()
+        })
+        .await
+    }
+
+    /// Return open sessions matching one scoped project and agent.
+    ///
+    /// Results are newest-first so callers can default to finalizing only the
+    /// latest open session while offering an explicit all-sessions mode.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn open_sessions_for_scope_agent(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        agent_kind: AgentKind,
+        limit: Option<usize>,
+    ) -> StoreResult<Vec<OpenSession>> {
+        let agent = agent_kind.as_str().to_string();
+        self.with_conn(move |conn| {
+            let limit_clause = limit.map_or(String::new(), |n| format!(" LIMIT {}", n.max(1)));
+            let sql = format!(
+                "SELECT id, cwd FROM sessions \
+                 WHERE workspace_id = ?1 AND project_id = ?2 \
+                   AND agent_kind = ?3 AND ended_at IS NULL \
+                 ORDER BY started_at DESC, id DESC{limit_clause}"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes(), agent],
+                |row| {
+                    let id_bytes: Vec<u8> = row.get(0)?;
+                    let cwd: Option<String> = row.get(1)?;
+                    Ok((id_bytes, cwd))
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id_bytes, cwd) = row?;
+                out.push(OpenSession {
+                    session_id: SessionId::from_slice(&id_bytes)?,
+                    cwd,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// How a `SessionEnd` should treat its target session (issue #152).
+    ///
+    /// The old boolean ("is the session open?") conflated two very different
+    /// ended states: a *duplicate/stale* end (nothing happened since
+    /// `ended_at` — drop it, the reason the guard exists) and a *re-end* of a
+    /// resumed session (the agent reused the id and kept working after the
+    /// first end — the end path must run again or the resumed work never
+    /// reaches the compiled session page).
+    pub async fn session_end_disposition(
+        &self,
+        session_id: SessionId,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        agent_kind: AgentKind,
+    ) -> StoreResult<SessionEndDisposition> {
+        let agent = agent_kind.as_str().to_string();
+        self.with_conn(move |conn| {
+            let ended_at: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT ended_at FROM sessions \
+                     WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+                       AND agent_kind = ?4",
+                    params![
+                        session_id.as_bytes(),
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                        agent,
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(ended_at) = ended_at else {
+                // Missing, cross-scope, or cross-agent: never end it.
+                return Ok(SessionEndDisposition::DropStale);
+            };
+            let Some(ended_at) = ended_at else {
+                return Ok(SessionEndDisposition::Open);
+            };
+            let newer: u64 = conn.query_row(
+                "SELECT COUNT(*) FROM observations \
+                 WHERE session_id = ?1 AND created_at > ?2",
+                params![session_id.as_bytes(), ended_at],
+                |row| row.get(0),
+            )?;
+            if newer > 0 {
+                Ok(SessionEndDisposition::ReEndWithNewWork)
+            } else {
+                Ok(SessionEndDisposition::DropStale)
+            }
+        })
+        .await
+    }
+
+    /// Return completed sessions eligible for scheduled auto-improvement.
+    ///
+    /// The scheduler uses a persisted first-run watermark so an upgrade with an
+    /// LLM provider configured does not chew through historical backlog by
+    /// default. The scheduler inserts a per-session claim before the LLM call,
+    /// so failed scheduled reviews do not retry forever or starve newer
+    /// sessions. Any existing auto-improvement run row for a session also counts
+    /// as a scheduler review for candidate selection; manual reruns remain
+    /// available through CLI/admin/MCP.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn auto_improve_candidate_sessions(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        min_session_age_secs: u64,
+        limit: usize,
+    ) -> StoreResult<Vec<AutoImproveCandidateSession>> {
+        let cutoff = Timestamp::now().as_microsecond().saturating_sub(
+            (min_session_age_secs.min(i64::MAX as u64 / 1_000_000) as i64) * 1_000_000,
+        );
+        self.with_conn(move |conn| {
+            let watermark: Option<i64> = conn
+                .query_row(
+                    "SELECT watermark_ended_at FROM auto_improve_scheduler_state \
+                     WHERE workspace_id = ?1 AND project_id = ?2",
+                    params![workspace_id.as_bytes(), project_id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(watermark) = watermark else {
+                return Ok(Vec::new());
+            };
+
+            let mut stmt = conn.prepare_cached(
+                "SELECT s.id, s.ended_at FROM sessions s \
+                 WHERE s.workspace_id = ?1 \
+                   AND s.project_id = ?2 \
+                   AND s.ended_at IS NOT NULL \
+                   AND s.ended_at > ?3 \
+                   AND s.ended_at <= ?4 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM auto_improve_scheduler_claims c \
+                       WHERE c.workspace_id = s.workspace_id \
+                         AND c.project_id = s.project_id \
+                         AND c.session_id = s.id \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM auto_improve_runs r \
+                       WHERE r.workspace_id = s.workspace_id \
+                         AND r.project_id = s.project_id \
+                         AND r.session_id = s.id \
+                   ) \
+                 ORDER BY s.ended_at ASC, s.started_at ASC \
+                 LIMIT ?5",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    watermark,
+                    cutoff,
+                    limit.min(i64::MAX as usize) as i64,
+                ],
+                |row| {
+                    let id_bytes: Vec<u8> = row.get(0)?;
+                    Ok((id_bytes, row.get::<_, i64>(1)?))
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id_bytes, ended_at) = row?;
+                out.push(AutoImproveCandidateSession {
+                    session_id: SessionId::from_slice(&id_bytes)?,
+                    ended_at,
+                });
             }
             Ok(out)
         })
@@ -862,10 +1432,11 @@ impl ReaderPool {
     ) -> StoreResult<Vec<(String, String, u32, u64)>> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT provider, model, dim, COUNT(*) \
-                 FROM page_embeddings \
-                 WHERE NOT (provider = ?1 AND model = ?2 AND dim = ?3) \
-                 GROUP BY provider, model, dim",
+                "SELECT pe.provider, pe.model, pe.dim, COUNT(*) \
+                 FROM page_embeddings pe \
+                 JOIN pages pg ON pg.id = pe.page_id AND pg.is_latest = 1 \
+                 WHERE NOT (pe.provider = ?1 AND pe.model = ?2 AND pe.dim = ?3) \
+                 GROUP BY pe.provider, pe.model, pe.dim",
             )?;
             let rows = stmt.query_map(params![provider, model, dim], |row| {
                 let provider: String = row.get(0)?;
@@ -1133,8 +1704,22 @@ impl ReaderPool {
         Ok(out)
     }
 
-    /// Return the latest open handoff for the project, optionally
-    /// filtered to a specific `cwd`.
+    /// Return the open handoff the next session should pick up.
+    ///
+    /// A manual handoff (`memory_handoff_begin`, which always sets
+    /// `from_session_id = None`) is project-wide and always a candidate,
+    /// whatever cwd it carries. An auto SessionEnd handoff
+    /// (`from_session_id = Some`) is a candidate only when its cwd is an
+    /// ancestor-or-equal of `cwd_filter` (path-boundary, the prior art's
+    /// check rather than exact equality: a handoff left in `/repo` reaches a
+    /// session in `/repo/api`, but never `/repo-other`). Among candidates a
+    /// manual handoff wins over an auto one, then the most specific cwd, then
+    /// the most recent — so an explicit "where we left off" baton
+    /// deterministically beats the heuristic SessionEnd handoff, regardless of
+    /// whether the model passed a cwd. With `cwd_filter == None` every open
+    /// handoff is a candidate (project-wide read, e.g. the web overview). The
+    /// path-boundary is computed in Rust rather than SQL `LIKE` so `%`/`_` in a
+    /// path can never act as a wildcard.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -1145,40 +1730,30 @@ impl ReaderPool {
         cwd_filter: Option<String>,
     ) -> StoreResult<Option<Handoff>> {
         self.with_conn(move |conn| {
-            let mut stmt: rusqlite::Statement<'_> = if let Some(_cwd) = cwd_filter.as_deref() {
-                conn.prepare(
-                    "SELECT id, workspace_id, project_id, from_session_id, from_agent, to_agent, \
-                            cwd, summary, open_questions, next_steps, files_touched, state, \
-                            created_at, accepted_by, accepted_at, accepted_by_session \
-                     FROM handoffs \
-                     WHERE workspace_id = ?1 AND project_id = ?2 AND cwd = ?3 \
-                       AND state = 'open' \
-                     ORDER BY created_at DESC LIMIT 1",
-                )?
-            } else {
-                conn.prepare(
-                    "SELECT id, workspace_id, project_id, from_session_id, from_agent, to_agent, \
-                            cwd, summary, open_questions, next_steps, files_touched, state, \
-                            created_at, accepted_by, accepted_at, accepted_by_session \
-                     FROM handoffs \
-                     WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open' \
-                     ORDER BY created_at DESC LIMIT 1",
-                )?
-            };
-            let row_opt = if let Some(c) = cwd_filter.as_deref() {
-                stmt.query_row(
-                    params![workspace_id.as_bytes(), project_id.as_bytes(), c],
-                    row_to_handoff,
-                )
-                .optional()?
-            } else {
-                stmt.query_row(
-                    params![workspace_id.as_bytes(), project_id.as_bytes()],
-                    row_to_handoff,
-                )
-                .optional()?
-            };
-            row_opt.transpose()
+            let mut stmt = conn.prepare(
+                "SELECT id, workspace_id, project_id, from_session_id, from_agent, to_agent, \
+                        cwd, summary, open_questions, next_steps, files_touched, state, \
+                        created_at, accepted_by, accepted_at, accepted_by_session \
+                 FROM handoffs \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open' \
+                 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes()],
+                row_to_handoff,
+            )?;
+            let mut selected: Option<Handoff> = None;
+            for r in rows {
+                let handoff = r??;
+                if is_handoff_candidate(&handoff, cwd_filter.as_deref())
+                    && selected
+                        .as_ref()
+                        .is_none_or(|current| prefer_handoff(&handoff, current).is_gt())
+                {
+                    selected = Some(handoff);
+                }
+            }
+            Ok(selected)
         })
         .await
     }
@@ -1264,7 +1839,15 @@ impl ReaderPool {
             // `kind = "rule"` — see consolidator.rs::slugify_for_rule.
             let mut rules_stmt = conn.prepare_cached(
                 "SELECT path, title, \
-                        COALESCE(json_extract(frontmatter_json, '$.kind'), 'fact') AS kind, \
+                        COALESCE( \
+                            json_extract(frontmatter_json, '$.kind'), \
+                            CASE \
+                                WHEN path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                WHEN path LIKE 'decisions/%' THEN 'decision' \
+                                WHEN path LIKE 'gotchas/%' THEN 'gotcha' \
+                                ELSE 'fact' \
+                            END \
+                        ) AS kind, \
                         updated_at \
                  FROM pages \
                   WHERE is_latest = 1 AND path GLOB '_rules/*' \
@@ -1292,7 +1875,15 @@ impl ReaderPool {
 
             let mut recent_stmt = conn.prepare_cached(
                 "SELECT path, title, \
-                        COALESCE(json_extract(frontmatter_json, '$.kind'), 'fact') AS kind, \
+                        COALESCE( \
+                            json_extract(frontmatter_json, '$.kind'), \
+                            CASE \
+                                WHEN path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                WHEN path LIKE 'decisions/%' THEN 'decision' \
+                                WHEN path LIKE 'gotchas/%' THEN 'gotcha' \
+                                ELSE 'fact' \
+                            END \
+                        ) AS kind, \
                         updated_at \
                  FROM pages \
                  WHERE is_latest = 1 \
@@ -1314,6 +1905,8 @@ impl ReaderPool {
                 rules,
                 slots,
                 recent_pages,
+                cross_project_dependents: 0,
+                cross_project_dependencies: 0,
             })
         })
         .await
@@ -1388,7 +1981,15 @@ impl ReaderPool {
 
             let mut rules_stmt = conn.prepare_cached(
                 "SELECT path, title, \
-                        COALESCE(json_extract(frontmatter_json, '$.kind'), 'fact') AS kind, \
+                        COALESCE( \
+                            json_extract(frontmatter_json, '$.kind'), \
+                            CASE \
+                                WHEN path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                WHEN path LIKE 'decisions/%' THEN 'decision' \
+                                WHEN path LIKE 'gotchas/%' THEN 'gotcha' \
+                                ELSE 'fact' \
+                            END \
+                        ) AS kind, \
                         updated_at \
                  FROM pages \
                   WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1 AND path GLOB '_rules/*' \
@@ -1416,7 +2017,15 @@ impl ReaderPool {
 
             let mut recent_stmt = conn.prepare_cached(
                 "SELECT path, title, \
-                        COALESCE(json_extract(frontmatter_json, '$.kind'), 'fact') AS kind, \
+                        COALESCE( \
+                            json_extract(frontmatter_json, '$.kind'), \
+                            CASE \
+                                WHEN path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                WHEN path LIKE 'decisions/%' THEN 'decision' \
+                                WHEN path LIKE 'gotchas/%' THEN 'gotcha' \
+                                ELSE 'fact' \
+                            END \
+                        ) AS kind, \
                         updated_at \
                  FROM pages \
                  WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1 \
@@ -1425,6 +2034,227 @@ impl ReaderPool {
             )?;
             let recent_pages: Vec<BriefingPage> = recent_stmt
                 .query_map(params![workspace_id.as_bytes(), project_id.as_bytes(), recent_limit], briefing_page_from_row)?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let (cross_project_dependents, cross_project_dependencies) =
+                cross_project_degree(conn, workspace_id, project_id)?;
+            Ok(BriefingSnapshot {
+                counts,
+                activity_7d,
+                activity_30d,
+                last_observation_at,
+                pending_handoff_count,
+                rules,
+                slots,
+                recent_pages,
+                cross_project_dependents,
+                cross_project_dependencies,
+            })
+        })
+        .await
+    }
+
+    /// Return the latest open handoff for the workspace, aggregating
+    /// across all of its projects (no project filter).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_open_handoff_for_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<Option<Handoff>> {
+        self.with_conn(move |conn| {
+            let row_opt = conn
+                .query_row(
+                    "SELECT id, workspace_id, project_id, from_session_id, from_agent, to_agent, \
+                            cwd, summary, open_questions, next_steps, files_touched, state, \
+                            created_at, accepted_by, accepted_at, accepted_by_session \
+                     FROM handoffs \
+                     WHERE workspace_id = ?1 AND state = 'open' \
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![workspace_id.as_bytes()],
+                    row_to_handoff,
+                )
+                .optional()?;
+            row_opt.transpose()
+        })
+        .await
+    }
+
+    /// Look up a workspace name by id.
+    ///
+    /// Returns `None` when no matching workspace exists. Used by the
+    /// admission webhook chain to populate `AdmissionContext.workspace`
+    /// so external webhooks can address the page by human name without
+    /// re-implementing UUID→name lookup against the engine's store.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn workspace_name_by_id(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<Option<String>> {
+        self.with_conn(move |conn| {
+            let row_opt = conn
+                .query_row(
+                    "SELECT name FROM workspaces WHERE id = ?1",
+                    params![workspace_id.as_bytes()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(row_opt)
+        })
+        .await
+    }
+
+    /// Look up a project name by id within a workspace.
+    ///
+    /// Returns `None` when no matching project exists.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn project_name_by_id(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Option<String>> {
+        self.with_conn(move |conn| {
+            let row_opt = conn
+                .query_row(
+                    "SELECT name FROM projects WHERE id = ?1 AND workspace_id = ?2",
+                    params![project_id.as_bytes(), workspace_id.as_bytes()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(row_opt)
+        })
+        .await
+    }
+
+    /// Build a [`BriefingSnapshot`] aggregated across all projects in a
+    /// workspace.
+    ///
+    /// Mirrors [`ReaderPool::briefing_for_project`] but scopes every query
+    /// to the workspace only (no `project_id` filter).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn briefing_for_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+        recent_pages_limit: usize,
+    ) -> StoreResult<BriefingSnapshot> {
+        let recent_limit = recent_pages_limit.clamp(1, 100) as i64;
+        self.with_conn(move |conn| {
+            let now_us = jiff::Timestamp::now().as_microsecond();
+            let day_us: i64 = 86_400 * 1_000_000;
+            let cutoff_7d = now_us - 7 * day_us;
+            let cutoff_30d = now_us - 30 * day_us;
+
+            let counts = StatusCounts {
+                pages_latest: count_workspace(
+                    conn,
+                    "SELECT COUNT(*) FROM pages WHERE workspace_id = ?1 AND is_latest = 1",
+                    workspace_id,
+                )?,
+                pages_all: count_workspace(
+                    conn,
+                    "SELECT COUNT(*) FROM pages WHERE workspace_id = ?1",
+                    workspace_id,
+                )?,
+                sessions: count_workspace(
+                    conn,
+                    "SELECT COUNT(*) FROM sessions WHERE workspace_id = ?1",
+                    workspace_id,
+                )?,
+                observations: count_workspace(
+                    conn,
+                    "SELECT COUNT(*) FROM observations WHERE workspace_id = ?1",
+                    workspace_id,
+                )?,
+            };
+
+            let activity_7d = window_activity_workspace(conn, 7, cutoff_7d, workspace_id)?;
+            let activity_30d = window_activity_workspace(conn, 30, cutoff_30d, workspace_id)?;
+
+            let last_observation_at: Option<i64> = conn
+                .query_row(
+                    "SELECT MAX(created_at) FROM observations WHERE workspace_id = ?1",
+                    params![workspace_id.as_bytes()],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten();
+            let last_observation_at = last_observation_at
+                .and_then(|us| jiff::Timestamp::from_microsecond(us).ok())
+                .map(|ts| ts.to_string());
+
+            let pending_handoff_count = count_workspace(
+                conn,
+                "SELECT COUNT(*) FROM handoffs WHERE workspace_id = ?1 AND state = 'open'",
+                workspace_id,
+            )?;
+
+            let mut rules_stmt = conn.prepare_cached(
+                "SELECT path, title, \
+                        COALESCE( \
+                            json_extract(frontmatter_json, '$.kind'), \
+                            CASE \
+                                WHEN path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                WHEN path LIKE 'decisions/%' THEN 'decision' \
+                                WHEN path LIKE 'gotchas/%' THEN 'gotcha' \
+                                ELSE 'fact' \
+                            END \
+                        ) AS kind, \
+                        updated_at \
+                 FROM pages \
+                  WHERE workspace_id = ?1 AND is_latest = 1 AND path GLOB '_rules/*' \
+                  ORDER BY updated_at DESC",
+            )?;
+            let rules: Vec<BriefingPage> = rules_stmt
+                .query_map(params![workspace_id.as_bytes()], briefing_page_from_row)?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut slots_stmt = conn.prepare_cached(
+                "SELECT path, title, \
+                        COALESCE(json_extract(frontmatter_json, '$.kind'), 'slot') AS kind, \
+                        updated_at \
+                 FROM pages \
+                  WHERE workspace_id = ?1 AND is_latest = 1 AND path GLOB '_slots/*' \
+                  ORDER BY path ASC",
+            )?;
+            let slots: Vec<BriefingPage> = slots_stmt
+                .query_map(params![workspace_id.as_bytes()], briefing_page_from_row)?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let mut recent_stmt = conn.prepare_cached(
+                "SELECT path, title, \
+                        COALESCE( \
+                            json_extract(frontmatter_json, '$.kind'), \
+                            CASE \
+                                WHEN path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                WHEN path LIKE 'decisions/%' THEN 'decision' \
+                                WHEN path LIKE 'gotchas/%' THEN 'gotcha' \
+                                ELSE 'fact' \
+                            END \
+                        ) AS kind, \
+                        updated_at \
+                 FROM pages \
+                 WHERE workspace_id = ?1 AND is_latest = 1 \
+                 ORDER BY updated_at DESC \
+                 LIMIT ?2",
+            )?;
+            let recent_pages: Vec<BriefingPage> = recent_stmt
+                .query_map(
+                    params![workspace_id.as_bytes(), recent_limit],
+                    briefing_page_from_row,
+                )?
                 .collect::<Result<Vec<_>, _>>()?
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1438,6 +2268,254 @@ impl ReaderPool {
                 rules,
                 slots,
                 recent_pages,
+                cross_project_dependents: 0,
+                cross_project_dependencies: 0,
+            })
+        })
+        .await
+    }
+
+    /// Compute basic memory-health counters for a workspace.
+    ///
+    /// Returns `(stale, duplicates, orphans)`:
+    /// - `stale`: latest episodic pages not updated within `STALE_DAYS` (30).
+    /// - `duplicates`: extra latest pages that share a title.
+    /// - `orphans`: latest pages with no inbound or outbound links.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn memory_health_for_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> StoreResult<(u64, u64, u64)> {
+        self.memory_health_scoped(workspace_id, None).await
+    }
+
+    /// Per-project variant of [`ReaderPool::memory_health_for_workspace`]:
+    /// the same stale / duplicate / orphan counters, confined to one project.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn memory_health_for_project(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<(u64, u64, u64)> {
+        self.memory_health_scoped(workspace_id, Some(project_id))
+            .await
+    }
+
+    async fn memory_health_scoped(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: Option<ProjectId>,
+    ) -> StoreResult<(u64, u64, u64)> {
+        self.with_conn(move |conn| {
+            let now_us = jiff::Timestamp::now().as_microsecond();
+            let cutoff_30d = now_us - 30 * 86_400 * 1_000_000;
+            let proj = project_id.map(|p| Value::Blob(p.as_bytes().to_vec()));
+            let ws = || Value::Blob(workspace_id.as_bytes().to_vec());
+            // Optional project filter, anonymous-`?` style. The orphan query
+            // aliases pages as `p`, so it needs its own qualified clause.
+            let clause = if proj.is_some() {
+                " AND project_id = ?"
+            } else {
+                ""
+            };
+            let clause_p = if proj.is_some() {
+                " AND p.project_id = ?"
+            } else {
+                ""
+            };
+
+            let stale: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM pages \
+                         WHERE workspace_id = ? AND is_latest = 1 \
+                           AND tier = 'episodic' AND updated_at < ?{clause}"
+                    ),
+                    params_from_iter(
+                        [ws(), Value::Integer(cutoff_30d)]
+                            .into_iter()
+                            .chain(proj.clone()),
+                    ),
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+
+            let duplicates: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT COALESCE(SUM(c - 1), 0) FROM ( \
+                            SELECT COUNT(*) c FROM pages \
+                            WHERE workspace_id = ? AND is_latest = 1{clause} \
+                            GROUP BY title HAVING c > 1 \
+                         )"
+                    ),
+                    params_from_iter(std::iter::once(ws()).chain(proj.clone())),
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+
+            let orphans: i64 = conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM pages p \
+                         WHERE p.workspace_id = ? AND p.is_latest = 1{clause_p} \
+                           AND NOT EXISTS (SELECT 1 FROM links l WHERE l.from_page_id = p.id) \
+                           AND NOT EXISTS (SELECT 1 FROM links l WHERE l.to_page_id = p.id)"
+                    ),
+                    params_from_iter(std::iter::once(ws()).chain(proj.clone())),
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+
+            Ok((
+                u64::try_from(stale).unwrap_or(0),
+                u64::try_from(duplicates).unwrap_or(0),
+                u64::try_from(orphans).unwrap_or(0),
+            ))
+        })
+        .await
+    }
+
+    /// Drill-down lists behind [`ReaderPool::memory_health_for_workspace`]'s
+    /// counters: the actual stale / duplicate / orphan pages, each capped at
+    /// `limit`. Definitions mirror the counters exactly so the lists explain
+    /// the headline numbers.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn health_detail_for_workspace(
+        &self,
+        workspace_id: WorkspaceId,
+        limit: usize,
+    ) -> StoreResult<HealthDetail> {
+        self.health_detail_scoped(workspace_id, None, limit).await
+    }
+
+    /// Per-project variant of [`ReaderPool::health_detail_for_workspace`].
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn health_detail_for_project(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        limit: usize,
+    ) -> StoreResult<HealthDetail> {
+        self.health_detail_scoped(workspace_id, Some(project_id), limit)
+            .await
+    }
+
+    async fn health_detail_scoped(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: Option<ProjectId>,
+        limit: usize,
+    ) -> StoreResult<HealthDetail> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_conn(move |conn| {
+            let now_us = jiff::Timestamp::now().as_microsecond();
+            let cutoff_30d = now_us - 30 * 86_400 * 1_000_000;
+            let proj = project_id.map(|p| Value::Blob(p.as_bytes().to_vec()));
+            let ws = || Value::Blob(workspace_id.as_bytes().to_vec());
+            let clause = if proj.is_some() {
+                " AND pg.project_id = ?"
+            } else {
+                ""
+            };
+            let inner_clause = if proj.is_some() {
+                " AND project_id = ?"
+            } else {
+                ""
+            };
+
+            // Shared SELECT prefix: identity + path-inferred `kind`.
+            let select = "SELECT w.name, p.name, pg.path, pg.title, \
+                          COALESCE( \
+                              json_extract(pg.frontmatter_json, '$.kind'), \
+                              CASE \
+                                  WHEN pg.path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                  WHEN pg.path LIKE 'decisions/%' THEN 'decision' \
+                                  WHEN pg.path LIKE 'gotchas/%' THEN 'gotcha' \
+                                  ELSE 'fact' \
+                              END \
+                          ) \
+                   FROM pages pg \
+                   JOIN projects p ON p.id = pg.project_id \
+                   JOIN workspaces w ON w.id = pg.workspace_id ";
+
+            // Params follow placeholder order: ws, cutoff, [proj], limit.
+            let stale_sql = format!(
+                "{select} WHERE pg.workspace_id = ? AND pg.is_latest = 1 \
+                   AND pg.tier = 'episodic' AND pg.updated_at < ?{clause} \
+                 ORDER BY pg.updated_at ASC LIMIT ?"
+            );
+            let mut stale_stmt = conn.prepare(&stale_sql)?;
+            let stale = stale_stmt
+                .query_map(
+                    params_from_iter(
+                        [ws(), Value::Integer(cutoff_30d)]
+                            .into_iter()
+                            .chain(proj.clone())
+                            .chain(std::iter::once(Value::Integer(limit))),
+                    ),
+                    health_page_from_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            // Params: ws, [proj], ws(inner), [proj(inner)], limit.
+            let dup_sql = format!(
+                "{select} WHERE pg.workspace_id = ? AND pg.is_latest = 1{clause} \
+                   AND pg.title IN ( \
+                       SELECT title FROM pages \
+                       WHERE workspace_id = ? AND is_latest = 1{inner_clause} \
+                       GROUP BY title HAVING COUNT(*) > 1 \
+                   ) \
+                 ORDER BY pg.title, p.name LIMIT ?"
+            );
+            let mut dup_stmt = conn.prepare(&dup_sql)?;
+            let duplicates = dup_stmt
+                .query_map(
+                    params_from_iter(
+                        std::iter::once(ws())
+                            .chain(proj.clone())
+                            .chain(std::iter::once(ws()))
+                            .chain(proj.clone())
+                            .chain(std::iter::once(Value::Integer(limit))),
+                    ),
+                    health_page_from_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            // Params: ws, [proj], limit.
+            let orphan_sql = format!(
+                "{select} WHERE pg.workspace_id = ? AND pg.is_latest = 1{clause} \
+                   AND NOT EXISTS (SELECT 1 FROM links l WHERE l.from_page_id = pg.id) \
+                   AND NOT EXISTS (SELECT 1 FROM links l WHERE l.to_page_id = pg.id) \
+                 ORDER BY pg.updated_at DESC LIMIT ?"
+            );
+            let mut orphan_stmt = conn.prepare(&orphan_sql)?;
+            let orphans = orphan_stmt
+                .query_map(
+                    params_from_iter(
+                        std::iter::once(ws())
+                            .chain(proj.clone())
+                            .chain(std::iter::once(Value::Integer(limit))),
+                    ),
+                    health_page_from_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(HealthDetail {
+                stale,
+                duplicates,
+                orphans,
             })
         })
         .await
@@ -1452,13 +2530,23 @@ impl ReaderPool {
             let row_opt = conn
                 .query_row(
                     "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
-                            COALESCE(json_extract(pg.frontmatter_json, '$.kind'), 'fact'), \
+                            COALESCE( \
+                                json_extract(pg.frontmatter_json, '$.kind'), \
+                                CASE \
+                                    WHEN pg.path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                    WHEN pg.path LIKE 'decisions/%' THEN 'decision' \
+                                    WHEN pg.path LIKE 'gotchas/%' THEN 'gotcha' \
+                                    ELSE 'fact' \
+                                END \
+                            ), \
                             pg.tier, pg.pinned, pg.created_at, pg.updated_at, \
-                            sp.path AS supersedes_path \
+                            sp.path AS supersedes_path, \
+                            au.username, au.name, au.email \
                      FROM pages pg \
                      JOIN projects p ON p.id = pg.project_id \
                      JOIN workspaces w ON w.id = pg.workspace_id \
                      LEFT JOIN pages sp ON sp.id = pg.supersedes \
+                     LEFT JOIN users au ON au.id = pg.author_id \
                      WHERE pg.id = ?1 AND pg.is_latest = 1",
                     params![page_id.as_bytes()],
                     page_meta_from_row,
@@ -1483,20 +2571,228 @@ impl ReaderPool {
             let row_opt = conn
                 .query_row(
                     "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
-                            COALESCE(json_extract(pg.frontmatter_json, '$.kind'), 'fact'), \
+                            COALESCE( \
+                                json_extract(pg.frontmatter_json, '$.kind'), \
+                                CASE \
+                                    WHEN pg.path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                    WHEN pg.path LIKE 'decisions/%' THEN 'decision' \
+                                    WHEN pg.path LIKE 'gotchas/%' THEN 'gotcha' \
+                                    ELSE 'fact' \
+                                END \
+                            ), \
                             pg.tier, pg.pinned, pg.created_at, pg.updated_at, \
-                            sp.path AS supersedes_path \
+                            sp.path AS supersedes_path, \
+                            au.username, au.name, au.email \
                      FROM pages pg \
                      JOIN projects p ON p.id = pg.project_id \
                      JOIN workspaces w ON w.id = pg.workspace_id \
                      LEFT JOIN pages sp ON sp.id = pg.supersedes \
-                      WHERE pg.path = ?1 AND pg.is_latest = 1 \
-                      LIMIT 1",
+                     LEFT JOIN users au ON au.id = pg.author_id \
+                     WHERE pg.path = ?1 AND pg.is_latest = 1 \
+                     LIMIT 1",
                     params![path],
                     page_meta_from_row,
                 )
                 .optional()?;
             row_opt.transpose()
+        })
+        .await
+    }
+
+    /// Resolve the outgoing links and incoming back-links for the latest
+    /// version of a page identified by `(workspace_id, project_id, path)`.
+    ///
+    /// Both ends are constrained to `is_latest = 1`, so superseded versions
+    /// never leak into the link panel. Returns empty lists when the page is
+    /// missing or has no links.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn page_links(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: String,
+    ) -> StoreResult<PageLinks> {
+        self.with_conn(move |conn| {
+            let id_opt: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT id FROM pages \
+                     WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 \
+                       AND is_latest = 1",
+                    params![workspace_id.as_bytes(), project_id.as_bytes(), path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(id_bytes) = id_opt else {
+                return Ok(PageLinks::default());
+            };
+
+            // Outgoing: latest pages this page links to. Incoming: latest
+            // pages that link here. Both reuse the path-inference `kind`
+            // fallback so untagged pages still classify.
+            let outgoing = "SELECT DISTINCT pg.path, pg.title, \
+                            COALESCE( \
+                                json_extract(pg.frontmatter_json, '$.kind'), \
+                                CASE \
+                                    WHEN pg.path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                    WHEN pg.path LIKE 'decisions/%' THEN 'decision' \
+                                    WHEN pg.path LIKE 'gotchas/%' THEN 'gotcha' \
+                                    ELSE 'fact' \
+                                END \
+                            ), \
+                            ws.name, pr.name \
+                     FROM links l \
+                     JOIN pages pg ON pg.id = l.to_page_id \
+                     JOIN projects pr ON pr.id = pg.project_id \
+                     JOIN workspaces ws ON ws.id = pg.workspace_id \
+                     WHERE l.from_page_id = ?1 AND pg.is_latest = 1 \
+                     ORDER BY ws.name, pr.name, pg.path";
+            let incoming = "SELECT DISTINCT pg.path, pg.title, \
+                            COALESCE( \
+                                json_extract(pg.frontmatter_json, '$.kind'), \
+                                CASE \
+                                    WHEN pg.path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                    WHEN pg.path LIKE 'decisions/%' THEN 'decision' \
+                                    WHEN pg.path LIKE 'gotchas/%' THEN 'gotcha' \
+                                    ELSE 'fact' \
+                                END \
+                            ), \
+                            ws.name, pr.name \
+                     FROM links l \
+                     JOIN pages pg ON pg.id = l.from_page_id \
+                     JOIN projects pr ON pr.id = pg.project_id \
+                     JOIN workspaces ws ON ws.id = pg.workspace_id \
+                     WHERE l.to_page_id = ?1 AND pg.is_latest = 1 \
+                     ORDER BY ws.name, pr.name, pg.path";
+
+            let collect = |sql: &str| -> StoreResult<Vec<RelatedPage>> {
+                let mut stmt = conn.prepare(sql)?;
+                let rows = stmt.query_map(params![id_bytes], |row| {
+                    Ok(RelatedPage {
+                        path: row.get(0)?,
+                        title: row.get(1)?,
+                        kind: row.get(2)?,
+                        workspace: row.get(3)?,
+                        project: row.get(4)?,
+                    })
+                })?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                Ok(out)
+            };
+
+            Ok(PageLinks {
+                links: collect(outgoing)?,
+                backlinks: collect(incoming)?,
+            })
+        })
+        .await
+    }
+
+    /// List unresolved cross-project links authored by pages in this project
+    /// — declared dependencies on another project's page that don't resolve.
+    /// Each row says whether the named target project exists, so the lint can
+    /// tell a typo'd project name from a missing / renamed target page.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn dangling_cross_project_links(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Vec<DanglingCrossLink>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT fp.path, l.to_workspace, l.to_project, l.to_path, \
+                        EXISTS ( \
+                            SELECT 1 FROM projects pr \
+                            JOIN workspaces ws ON ws.id = pr.workspace_id \
+                            WHERE pr.name = l.to_project \
+                              AND ws.name = COALESCE( \
+                                  l.to_workspace, \
+                                  (SELECT name FROM workspaces WHERE id = ?1) \
+                              ) \
+                        ) AS project_exists \
+                 FROM links l \
+                 JOIN pages fp ON fp.id = l.from_page_id \
+                     AND fp.workspace_id = ?1 AND fp.project_id = ?2 AND fp.is_latest = 1 \
+                 WHERE l.to_page_id IS NULL AND l.to_project IS NOT NULL \
+                 ORDER BY fp.path, l.to_project, l.to_path",
+            )?;
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes()],
+                |row| {
+                    let exists: i64 = row.get(4)?;
+                    Ok(DanglingCrossLink {
+                        from_path: row.get(0)?,
+                        workspace: row.get(1)?,
+                        project: row.get(2)?,
+                        path: row.get(3)?,
+                        project_exists: exists != 0,
+                    })
+                },
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Resolved cross-project edges (links whose endpoints are in different
+    /// projects). When `scope` is `Some((ws, proj))`, only edges that touch
+    /// that project (as source or target) are returned; `None` returns the
+    /// whole cross-project graph. Powers `/api/v1/graph`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn cross_project_edges(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+    ) -> StoreResult<Vec<CrossProjectEdge>> {
+        self.with_conn(move |conn| {
+            let base = "SELECT fw.name, fpr.name, fp.path, tw.name, tpr.name, tp.path \
+                 FROM links l \
+                 JOIN pages fp ON fp.id = l.from_page_id AND fp.is_latest = 1 \
+                 JOIN pages tp ON tp.id = l.to_page_id AND tp.is_latest = 1 \
+                 JOIN projects fpr ON fpr.id = fp.project_id \
+                 JOIN workspaces fw ON fw.id = fp.workspace_id \
+                 JOIN projects tpr ON tpr.id = tp.project_id \
+                 JOIN workspaces tw ON tw.id = tp.workspace_id \
+                 WHERE fp.project_id != tp.project_id";
+            let map_row = |row: &rusqlite::Row<'_>| {
+                Ok(CrossProjectEdge {
+                    from_workspace: row.get(0)?,
+                    from_project: row.get(1)?,
+                    from_path: row.get(2)?,
+                    to_workspace: row.get(3)?,
+                    to_project: row.get(4)?,
+                    to_path: row.get(5)?,
+                })
+            };
+            let mut out = Vec::new();
+            if let Some((_ws, proj)) = scope {
+                let sql =
+                    format!("{base} AND (fp.project_id = ?1 OR tp.project_id = ?1) ORDER BY fw.name, fpr.name, fp.path");
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![proj.as_bytes()], map_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let sql = format!("{base} ORDER BY fw.name, fpr.name, fp.path");
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map([], map_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            Ok(out)
         })
         .await
     }
@@ -1509,7 +2805,28 @@ impl ReaderPool {
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn list_projects_with_stats(&self) -> StoreResult<Vec<ProjectSummary>> {
-        self.with_conn(|conn| {
+        self.list_projects_with_stats_filtered(None).await
+    }
+
+    /// Return one row per project within one workspace.
+    ///
+    /// Only `is_latest = 1` pages are counted.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_projects_with_stats_for_workspace(
+        &self,
+        workspace: String,
+    ) -> StoreResult<Vec<ProjectSummary>> {
+        self.list_projects_with_stats_filtered(Some(workspace))
+            .await
+    }
+
+    async fn list_projects_with_stats_filtered(
+        &self,
+        workspace: Option<String>,
+    ) -> StoreResult<Vec<ProjectSummary>> {
+        self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT w.name AS workspace_name, \
                         p.name AS project_name, \
@@ -1518,10 +2835,11 @@ impl ReaderPool {
                  FROM workspaces w \
                  JOIN projects p ON p.workspace_id = w.id \
                  LEFT JOIN pages pg ON pg.project_id = p.id AND pg.is_latest = 1 \
+                 WHERE (?1 IS NULL OR w.name = ?1) \
                  GROUP BY w.id, p.id \
                  ORDER BY last_updated_us DESC NULLS LAST",
             )?;
-            let rows = stmt.query_map([], |row| {
+            let rows = stmt.query_map(params![workspace], |row| {
                 let workspace_name: String = row.get(0)?;
                 let project_name: String = row.get(1)?;
                 let page_count: i64 = row.get(2)?;
@@ -1547,6 +2865,161 @@ impl ReaderPool {
         .await
     }
 
+    /// Return every `(workspace, project)` scope with its ids, names and
+    /// `repo_path` — the data needed to write each scope's self-describing
+    /// `_meta.md` manifest. Unlike [`list_projects_with_stats`], this carries
+    /// the surrogate ids (not just names), so a rebuild can key the wiki tree.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_all_scopes(&self) -> StoreResult<Vec<ScopeRow>> {
+        // (ws_id, ws_name, proj_id, proj_name, repo_path) as raw SQL columns.
+        type RawScope = (Vec<u8>, String, Vec<u8>, String, Option<String>);
+        let raw: Vec<RawScope> = self
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT w.id, w.name, p.id, p.name, p.repo_path \
+                     FROM projects p JOIN workspaces w ON w.id = p.workspace_id",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?;
+                let out: rusqlite::Result<Vec<_>> = rows.collect();
+                Ok(out?)
+            })
+            .await?;
+        raw.into_iter()
+            .map(|(wi, wn, pi, pn, rp)| {
+                Ok(ScopeRow {
+                    workspace_id: WorkspaceId::from_slice(&wi)?,
+                    workspace_name: wn,
+                    project_id: ProjectId::from_slice(&pi)?,
+                    project_name: pn,
+                    repo_path: rp,
+                })
+            })
+            .collect()
+    }
+
+    /// Return every workspace with its id and name so manifest backfill can
+    /// describe even empty workspaces that have no project rows yet.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_all_workspace_scopes(&self) -> StoreResult<Vec<WorkspaceScopeRow>> {
+        let raw: Vec<(Vec<u8>, String)> = self
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT id, name FROM workspaces")?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let out: rusqlite::Result<Vec<_>> = rows.collect();
+                Ok(out?)
+            })
+            .await?;
+        raw.into_iter()
+            .map(|(wi, wn)| {
+                Ok(WorkspaceScopeRow {
+                    workspace_id: WorkspaceId::from_slice(&wi)?,
+                    workspace_name: wn,
+                })
+            })
+            .collect()
+    }
+
+    /// Return counts that must be zero before `ai-memory reindex` runs.
+    ///
+    /// `reindex` is a rebuild-from-files operation, not an in-place repair of a
+    /// dirty DB. If rows already exist, stale derived rows or DB-only episodic
+    /// state could survive and contradict the "rebuilt from wiki" contract.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn reindex_target_status(&self) -> StoreResult<ReindexTargetStatus> {
+        self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT \
+                    (SELECT COUNT(*) FROM workspaces), \
+                    (SELECT COUNT(*) FROM projects), \
+                    (SELECT COUNT(*) FROM pages), \
+                    (SELECT COUNT(*) FROM links), \
+                    (SELECT COUNT(*) FROM page_embeddings), \
+                    (SELECT COUNT(*) FROM sessions), \
+                    (SELECT COUNT(*) FROM observations), \
+                    (SELECT COUNT(*) FROM handoffs), \
+                    (SELECT COUNT(*) FROM users), \
+                    (SELECT COUNT(*) FROM audit_log)",
+                [],
+                |row| {
+                    Ok(ReindexTargetStatus {
+                        workspaces: row.get(0)?,
+                        projects: row.get(1)?,
+                        pages: row.get(2)?,
+                        links: row.get(3)?,
+                        page_embeddings: row.get(4)?,
+                        sessions: row.get(5)?,
+                        observations: row.get(6)?,
+                        handoffs: row.get(7)?,
+                        users: row.get(8)?,
+                        audit_log: row.get(9)?,
+                    })
+                },
+            )?)
+        })
+        .await
+    }
+
+    /// Return one row per workspace with project/page-count and
+    /// last-updated aggregates. Used by custom frontends that need a
+    /// workspace chooser before narrowing into projects.
+    ///
+    /// Only `is_latest = 1` pages are counted.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_workspaces_with_stats(&self) -> StoreResult<Vec<WorkspaceSummary>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT w.name AS workspace_name, \
+                        COUNT(DISTINCT p.id) AS project_count, \
+                        COUNT(pg.id) AS page_count, \
+                        MAX(pg.updated_at) AS last_updated_us \
+                 FROM workspaces w \
+                 LEFT JOIN projects p ON p.workspace_id = w.id \
+                 LEFT JOIN pages pg ON pg.project_id = p.id AND pg.is_latest = 1 \
+                 GROUP BY w.id \
+                 ORDER BY w.name ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let workspace_name: String = row.get(0)?;
+                let project_count: i64 = row.get(1)?;
+                let page_count: i64 = row.get(2)?;
+                let last_updated_us: Option<i64> = row.get(3)?;
+                Ok((workspace_name, project_count, page_count, last_updated_us))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (workspace_name, project_count, page_count, last_updated_us) = r?;
+                let last_updated = last_updated_us
+                    .and_then(|us| jiff::Timestamp::from_microsecond(us).ok())
+                    .map(|ts| ts.to_string());
+                #[allow(clippy::cast_sign_loss)]
+                out.push(WorkspaceSummary {
+                    workspace_name,
+                    project_count: project_count.max(0) as u64,
+                    page_count: page_count.max(0) as u64,
+                    last_updated,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// All `is_latest = 1` pages under a given (workspace, project),
     /// ordered by path ascending. Used by the web UI tree view.
     ///
@@ -1562,7 +3035,15 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT pg.path, pg.title, \
-                        COALESCE(json_extract(pg.frontmatter_json, '$.kind'), 'fact') AS kind, \
+                        COALESCE( \
+                            json_extract(pg.frontmatter_json, '$.kind'), \
+                            CASE \
+                                WHEN pg.path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                WHEN pg.path LIKE 'decisions/%' THEN 'decision' \
+                                WHEN pg.path LIKE 'gotchas/%' THEN 'gotcha' \
+                                ELSE 'fact' \
+                            END \
+                        ) AS kind, \
                         pg.tier, pg.updated_at \
                  FROM pages pg \
                  JOIN projects p ON p.id = pg.project_id \
@@ -1616,19 +3097,421 @@ impl ReaderPool {
             let row_opt = conn
                 .query_row(
                     "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
-                            COALESCE(json_extract(pg.frontmatter_json, '$.kind'), 'fact'), \
+                            COALESCE( \
+                                json_extract(pg.frontmatter_json, '$.kind'), \
+                                CASE \
+                                    WHEN pg.path LIKE '\\_rules/%' ESCAPE '\\' THEN 'rule' \
+                                    WHEN pg.path LIKE 'decisions/%' THEN 'decision' \
+                                    WHEN pg.path LIKE 'gotchas/%' THEN 'gotcha' \
+                                    ELSE 'fact' \
+                                END \
+                            ), \
                             pg.tier, pg.pinned, pg.created_at, pg.updated_at, \
-                            sp.path AS supersedes_path \
+                            sp.path AS supersedes_path, \
+                            au.username, au.name, au.email \
                      FROM pages pg \
                      JOIN projects p ON p.id = pg.project_id \
                      JOIN workspaces w ON w.id = pg.workspace_id \
-                      LEFT JOIN pages sp ON sp.id = pg.supersedes \
-                      WHERE w.name = ?1 AND p.name = ?2 AND pg.path = ?3 AND pg.is_latest = 1",
+                     LEFT JOIN pages sp ON sp.id = pg.supersedes \
+                     LEFT JOIN users au ON au.id = pg.author_id \
+                     WHERE w.name = ?1 AND p.name = ?2 AND pg.path = ?3 AND pg.is_latest = 1",
                     params![workspace, project, page_path],
                     page_meta_from_row,
                 )
                 .optional()?;
             row_opt.transpose()
+        })
+        .await
+    }
+
+    /// Fetch the latest version's stored body/title/frontmatter for a page by
+    /// `(workspace_id, project_id, path)`. Used as a DB-backed fallback for
+    /// `memory_read_page` when the on-disk markdown read fails (index/disk
+    /// skew — see `gotchas/read-page-by-query-misses`). Returns `None` when no
+    /// `is_latest` row exists.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn page_body_by_ids(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &str,
+    ) -> StoreResult<Option<StoredPageBody>> {
+        let path = path.to_owned();
+        self.with_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT title, body, frontmatter_json, tier, pinned FROM pages \
+                     WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 \
+                       AND is_latest = 1",
+                    params![workspace_id.as_bytes(), project_id.as_bytes(), path],
+                    |row| {
+                        Ok(StoredPageBody {
+                            title: row.get(0)?,
+                            body: row.get(1)?,
+                            frontmatter_json: row.get(2)?,
+                            tier: row.get(3)?,
+                            pinned: row.get::<_, i64>(4)? != 0,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    /// List auto-improvement proposals for one scope, optionally filtered by status.
+    pub async fn list_auto_improve_proposals(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        status: Option<AutoImproveProposalStatus>,
+        limit: usize,
+    ) -> StoreResult<Vec<AutoImproveProposalSummary>> {
+        self.with_conn(move |conn| {
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let sql = if status.is_some() {
+                "SELECT id, run_id, workspace_id, project_id, status, operation, target_path, \
+                        kind, title, confidence, staged_at, decided_at \
+                 FROM auto_improve_proposals \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND status = ?3 \
+                 ORDER BY staged_at DESC LIMIT ?4"
+            } else {
+                "SELECT id, run_id, workspace_id, project_id, status, operation, target_path, \
+                        kind, title, confidence, staged_at, decided_at \
+                 FROM auto_improve_proposals \
+                 WHERE workspace_id = ?1 AND project_id = ?2 \
+                 ORDER BY staged_at DESC LIMIT ?3"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mut out = Vec::new();
+            if let Some(status) = status {
+                let rows = stmt.query_map(
+                    params![
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                        status.as_str(),
+                        limit
+                    ],
+                    summary_from_row,
+                )?;
+                for row in rows {
+                    out.push(row?);
+                }
+            } else {
+                let rows = stmt.query_map(
+                    params![workspace_id.as_bytes(), project_id.as_bytes(), limit],
+                    summary_from_row,
+                )?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Read one proposal by id, failing closed when the scope does not match.
+    pub async fn auto_improve_proposal_detail(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        proposal_id: AutoImproveProposalId,
+    ) -> StoreResult<Option<AutoImproveProposalDetail>> {
+        self.with_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, run_id, workspace_id, project_id, status, operation, target_path, \
+                            kind, title, confidence, staged_at, decided_at, rationale, \
+                            evidence_json, body_markdown, body_sha256, artifact_path, \
+                            artifact_sha256, target_latest_page_id_at_stage, \
+                            target_body_sha256_at_stage, target_updated_at_at_stage, \
+                            decision_reason, decided_by_author_id, decided_by_actor_json, \
+                            applied_page_id, checkpoint, edit_mode, patch_json, \
+                            expected_base_body_sha256, materialized_base_body_sha256 \
+                     FROM auto_improve_proposals \
+                     WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3",
+                    params![
+                        proposal_id.as_bytes(),
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                    ],
+                    |row| {
+                        let summary = summary_from_row(row)?;
+                        let evidence_raw: String = row.get(13)?;
+                        let body_hash = bytes32(row.get(15)?).map_err(to_sql_err)?;
+                        let artifact_hash = opt_bytes32(row.get(17)?).map_err(to_sql_err)?;
+                        let staged_page_id = row
+                            .get::<_, Option<Vec<u8>>>(18)?
+                            .map(|b| PageId::from_slice(&b))
+                            .transpose()
+                            .map_err(to_sql_err)?;
+                        let staged_body_hash = opt_bytes32(row.get(19)?).map_err(to_sql_err)?;
+                        let decided_author = row
+                            .get::<_, Option<Vec<u8>>>(22)?
+                            .map(|b| UserId::from_slice(&b))
+                            .transpose()
+                            .map_err(to_sql_err)?;
+                        let decided_actor_raw: Option<String> = row.get(23)?;
+                        let applied_page_id = row
+                            .get::<_, Option<Vec<u8>>>(24)?
+                            .map(|b| PageId::from_slice(&b))
+                            .transpose()
+                            .map_err(to_sql_err)?;
+                        let patch_raw: Option<String> = row.get(27)?;
+                        Ok(AutoImproveProposalDetail {
+                            summary,
+                            rationale: row.get(12)?,
+                            evidence_json: serde_json::from_str(&evidence_raw)
+                                .map_err(to_sql_err)?,
+                            body_markdown: row.get(14)?,
+                            body_sha256: body_hash,
+                            artifact_path: row.get(16)?,
+                            artifact_sha256: artifact_hash,
+                            target_latest_page_id_at_stage: staged_page_id,
+                            target_body_sha256_at_stage: staged_body_hash,
+                            target_updated_at_at_stage: row.get(20)?,
+                            decision_reason: row.get(21)?,
+                            decided_by_author_id: decided_author,
+                            decided_by_actor_json: decided_actor_raw
+                                .map(|raw| serde_json::from_str(&raw))
+                                .transpose()
+                                .map_err(to_sql_err)?,
+                            applied_page_id,
+                            checkpoint: row.get(25)?,
+                            edit_mode: row.get(26)?,
+                            patch_json: patch_raw
+                                .map(|raw| serde_json::from_str(&raw))
+                                .transpose()
+                                .map_err(to_sql_err)?,
+                            expected_base_body_sha256: opt_bytes32(row.get(28)?)
+                                .map_err(to_sql_err)?,
+                            materialized_base_body_sha256: opt_bytes32(row.get(29)?)
+                                .map_err(to_sql_err)?,
+                            events: Vec::new(),
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(mut detail) = row else {
+                return Ok(None);
+            };
+            let mut stmt = conn.prepare(
+                "SELECT id, proposal_id, event, actor_json, author_id, detail_json, at \
+                 FROM auto_improve_proposal_events \
+                 WHERE proposal_id = ?1 ORDER BY at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![proposal_id.as_bytes()], |row| {
+                let proposal_id = AutoImproveProposalId::from_slice(&row.get::<_, Vec<u8>>(1)?)
+                    .map_err(to_sql_err)?;
+                let actor_raw: String = row.get(3)?;
+                let detail_raw: String = row.get(5)?;
+                let author_id = row
+                    .get::<_, Option<Vec<u8>>>(4)?
+                    .map(|b| UserId::from_slice(&b))
+                    .transpose()
+                    .map_err(to_sql_err)?;
+                Ok(AutoImproveProposalEvent {
+                    id: row.get(0)?,
+                    proposal_id,
+                    event: row.get(2)?,
+                    actor_json: serde_json::from_str(&actor_raw).map_err(to_sql_err)?,
+                    author_id,
+                    detail_json: serde_json::from_str(&detail_raw).map_err(to_sql_err)?,
+                    at: row.get(6)?,
+                })
+            })?;
+            for row in rows {
+                detail.events.push(row?);
+            }
+            Ok(Some(detail))
+        })
+        .await
+    }
+
+    /// Read recent rejection-buffer entries for one workspace/project scope.
+    pub async fn recent_auto_improve_rejections(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        limit: usize,
+        since_created_at: Option<i64>,
+    ) -> StoreResult<Vec<AutoImproveRejectionSummary>> {
+        self.with_conn(move |conn| {
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let since = since_created_at.unwrap_or(0);
+            let mut stmt = conn.prepare(
+                "SELECT id, workspace_id, project_id, target_path, kind, operation, edit_mode, \
+                        reason, normalized_fingerprint, summary, evidence_json, source_run_id, \
+                        source_proposal_id, created_at \
+                 FROM auto_improve_rejections \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND created_at >= ?3 \
+                 ORDER BY created_at DESC LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes(), since, limit],
+                |row| {
+                    let id_bytes: Vec<u8> = row.get(0)?;
+                    let id = Uuid::from_slice(&id_bytes).map_err(to_sql_err)?.to_string();
+                    let workspace_id =
+                        WorkspaceId::from_slice(&row.get::<_, Vec<u8>>(1)?).map_err(to_sql_err)?;
+                    let project_id =
+                        ProjectId::from_slice(&row.get::<_, Vec<u8>>(2)?).map_err(to_sql_err)?;
+                    let evidence_raw: String = row.get(10)?;
+                    let source_run_id = row
+                        .get::<_, Option<Vec<u8>>>(11)?
+                        .map(|b| AutoImproveRunId::from_slice(&b))
+                        .transpose()
+                        .map_err(to_sql_err)?;
+                    let source_proposal_id = row
+                        .get::<_, Option<Vec<u8>>>(12)?
+                        .map(|b| AutoImproveProposalId::from_slice(&b))
+                        .transpose()
+                        .map_err(to_sql_err)?;
+                    Ok(AutoImproveRejectionSummary {
+                        id,
+                        workspace_id,
+                        project_id,
+                        target_path: row.get(3)?,
+                        kind: row.get(4)?,
+                        operation: row.get(5)?,
+                        edit_mode: row.get(6)?,
+                        reason: row.get(7)?,
+                        normalized_fingerprint: row.get(8)?,
+                        summary: row.get(9)?,
+                        evidence_json: serde_json::from_str(&evidence_raw).map_err(to_sql_err)?,
+                        source_run_id,
+                        source_proposal_id,
+                        created_at: row.get(13)?,
+                    })
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Aggregate auto-improvement telemetry for one workspace/project scope.
+    ///
+    /// `since_created_at` filters by run/proposal/rejection creation time in Unix
+    /// microseconds. Maintenance/report proposals are excluded from learning
+    /// metrics and counted separately.
+    pub async fn auto_improve_telemetry_aggregate(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        since_created_at: i64,
+        top_limit: usize,
+    ) -> StoreResult<AutoImproveTelemetryAggregate> {
+        self.with_conn(move |conn| {
+            let top_limit = i64::try_from(top_limit).unwrap_or(i64::MAX);
+            let run_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM auto_improve_runs
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND created_at >= ?3",
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    since_created_at
+                ],
+                |row| row.get(0),
+            )?;
+            let runs_with_learning_proposals: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT run_id) FROM auto_improve_proposals
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND staged_at >= ?3
+                   AND kind NOT IN ('curator_report', 'auto_improve_report')",
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    since_created_at
+                ],
+                |row| row.get(0),
+            )?;
+            Ok(AutoImproveTelemetryAggregate {
+                run_count: usize::try_from(run_count).unwrap_or(usize::MAX),
+                runs_with_learning_proposals: usize::try_from(runs_with_learning_proposals)
+                    .unwrap_or(usize::MAX),
+                proposals_by_status: auto_improve_group_counts(
+                    conn,
+                    "status",
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                    None,
+                )?,
+                proposals_by_operation: auto_improve_group_counts(
+                    conn,
+                    "operation",
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                    None,
+                )?,
+                proposals_by_edit_mode: auto_improve_group_counts(
+                    conn,
+                    "edit_mode",
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                    None,
+                )?,
+                proposals_by_kind: auto_improve_group_counts(
+                    conn,
+                    "kind",
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                    None,
+                )?,
+                maintenance_proposals_by_kind: auto_improve_group_counts(
+                    conn,
+                    "kind",
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                    Some("kind IN ('curator_report', 'auto_improve_report')"),
+                )?,
+                top_targets: auto_improve_group_counts(
+                    conn,
+                    "target_path",
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                    Some("kind NOT IN ('curator_report', 'auto_improve_report')"),
+                )?
+                .into_iter()
+                .take(usize::try_from(top_limit).unwrap_or(usize::MAX))
+                .collect(),
+                rejections_by_reason: auto_improve_rejection_group_counts(
+                    conn,
+                    "r.reason",
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                    top_limit,
+                )?,
+                repeated_rejection_fingerprints: auto_improve_repeated_rejection_fingerprints(
+                    conn,
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                    top_limit,
+                )?,
+                rejected_targets: auto_improve_rejection_group_counts(
+                    conn,
+                    "COALESCE(r.target_path, '(none)')",
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                    top_limit,
+                )?,
+            })
         })
         .await
     }
@@ -1685,6 +3568,346 @@ impl ReaderPool {
                 .transpose()
         })
         .await
+    }
+
+    /// Find the existing project whose `repo_path` is the longest
+    /// prefix of `cwd`, if any. Used by the hook router before
+    /// auto-creating a new project from `basename(cwd)` so an event
+    /// whose cwd is inside an existing project's tree resolves to
+    /// that parent instead of materialising a fragment project for
+    /// the subdirectory name.
+    ///
+    /// `ORDER BY length(repo_path) DESC` picks the most-specific
+    /// match: if the operator declared a sub-project via
+    /// `.ai-memory.toml` (which writes its own row with a longer
+    /// `repo_path`), the sub-project wins over its outer parent.
+    ///
+    /// **Boundary safety.** Every layer of this query has explicit
+    /// guards so a path-shaped value can't accidentally widen the
+    /// match set:
+    ///
+    /// - `workspace_id = ?1` — never matches a project in another
+    ///   workspace.
+    /// - `repo_path IS NOT NULL` plus Rust-side normalization rejects stored
+    ///   values that would match too broadly (`NULL`, `''`, `/`) or fail the
+    ///   `<repo_path>/%` boundary (trailing slash/backslash).
+    /// - Stored `repo_path` wildcards (`%`, `_`) are compared as literal path
+    ///   bytes in Rust, not as SQL `LIKE` wildcards.
+    /// - A normalized stored `repo_path` equal to the operator's home
+    ///   directory (`home`) is never matched.
+    ///   Such a row would be a prefix catch-all for every project
+    ///   beneath `$HOME`; the caller passes the server's own `$HOME`
+    ///   (filesystem root `/` is already excluded by the
+    ///   `length(repo_path) > 1` guard). A `None` `home` is a no-op.
+    /// - Input canonicalisation — trailing slashes stripped; cwds
+    ///   containing dot-segments (`/foo/../bar`, `/./x`) are rejected
+    ///   outright so a traversal-style path can't match a parent it
+    ///   doesn't logically belong to.
+    ///
+    /// Returns `None` (caller falls through to create-by-basename)
+    /// for every defensive case so a bad input degrades the same way
+    /// as "no match" rather than picking the wrong project.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn find_project_by_cwd_prefix(
+        &self,
+        workspace_id: WorkspaceId,
+        cwd: String,
+        home: Option<&str>,
+    ) -> StoreResult<Option<(ProjectId, String)>> {
+        let home = home.map(|h| normalize_cwd(h).into_owned());
+        let cwd_norm = normalize_cwd(&cwd).into_owned();
+        if !is_safe_cwd_for_prefix_match(&cwd_norm) {
+            return Ok(None);
+        }
+        self.with_conn(move |conn| {
+            // Compare in Rust instead of SQL LIKE so stored `%`/`_` bytes stay
+            // literal and legacy Windows rows with backslashes keep matching a
+            // slash-normalized hook cwd. New writes normalize `repo_path`, but
+            // this compatibility read path protects existing databases.
+            let mut stmt = conn.prepare(
+                "SELECT id, name, repo_path FROM projects \
+                 WHERE workspace_id = ?1 AND repo_path IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![workspace_id.as_bytes()], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut matches = Vec::new();
+            for row in rows {
+                let (bytes, name, repo_path) = row?;
+                if has_trailing_path_separator(&repo_path) {
+                    continue;
+                }
+                let repo_norm = normalize_cwd(&repo_path).into_owned();
+                if repo_norm.len() <= 1
+                    || !is_safe_cwd_for_prefix_match(&repo_norm)
+                    || home.as_deref() == Some(repo_norm.as_str())
+                {
+                    continue;
+                }
+                if cwd_within(&repo_norm, &cwd_norm) {
+                    matches.push((bytes, name, repo_norm.len()));
+                }
+            }
+            matches.sort_by_key(|entry| std::cmp::Reverse(entry.2));
+            matches
+                .into_iter()
+                .next()
+                .map(|(bytes, name, _)| {
+                    ProjectId::from_slice(&bytes)
+                        .map(|id| (id, name))
+                        .map_err(StoreError::from)
+                })
+                .transpose()
+        })
+        .await
+    }
+
+    /// Structural cross-project contamination audit (cheap, SQL-only, no LLM).
+    ///
+    /// Two HIGH-precision heuristics:
+    /// - **CHECK A** (`session_wrong_bucket`): a session whose `cwd`
+    ///   longest-prefix-resolves to a *different* project than the one it landed
+    ///   in — the direct signature of the auto-scope bleed bug. Resolved with the
+    ///   same prefix and cwd-safety rules as [`Self::find_project_by_cwd_prefix`],
+    ///   so the audit never claims a session a live resolve would not.
+    /// - **CHECK B** (`observation_session_drift`): an observation whose
+    ///   `project_id` disagrees with its owning session's. On a healthy DB this
+    ///   is always empty, so a non-empty result is a regression alarm.
+    ///
+    /// Detects only contamination with a STRUCTURAL trace; purely semantic
+    /// mislandings (topic-level, no cwd/session anomaly) are not detectable.
+    /// `scope` restricts findings to the given landed `(workspace, project)`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn audit_contamination(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        home: Option<&str>,
+    ) -> StoreResult<ContaminationReport> {
+        let scoped = scope.is_some();
+        let home = home.map(|h| normalize_cwd(h).into_owned());
+        let scope_params: Vec<Value> = match &scope {
+            Some((ws, proj)) => vec![
+                Value::Blob(ws.as_bytes().to_vec()),
+                Value::Blob(proj.as_bytes().to_vec()),
+            ],
+            None => Vec::new(),
+        };
+
+        // One connection: CHECK B findings + the candidate session list + the
+        // valid repo_path prefixes used to resolve CHECK A. Loading prefixes
+        // once avoids a reader query per historical session while preserving the
+        // same path boundary and safety rules as the runtime resolver.
+        type Candidate = (String, WorkspaceId, ProjectId, String, String, String);
+        type Prefix = (WorkspaceId, ProjectId, String, String);
+        let sp_b = scope_params.clone();
+        let (mut findings, candidates, prefixes): (
+            Vec<ContaminationFinding>,
+            Vec<Candidate>,
+            Vec<Prefix>,
+        ) = self
+            .with_conn(move |conn| {
+                let mut findings: Vec<ContaminationFinding> = Vec::new();
+
+                // CHECK B — observation drifted from its owning session.
+                let mut b_sql = String::from(
+                    "SELECT lower(hex(o.id)), lower(hex(o.session_id)), wl.name, pl.name, pe.name \
+                     FROM observations o \
+                     JOIN sessions s ON s.id = o.session_id \
+                     JOIN workspaces wl ON wl.id = o.workspace_id \
+                     JOIN projects pl ON pl.id = o.project_id \
+                     JOIN projects pe ON pe.id = s.project_id \
+                     WHERE o.project_id != s.project_id",
+                );
+                if scoped {
+                    b_sql.push_str(" AND o.workspace_id = ? AND o.project_id = ?");
+                }
+                {
+                    let mut stmt = conn.prepare(&b_sql)?;
+                    let rows = stmt.query_map(params_from_iter(sp_b.iter()), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    })?;
+                    for r in rows {
+                        let (id, sess, lws, lproj, eproj) = r?;
+                        findings.push(ContaminationFinding {
+                            check: "observation_session_drift",
+                            confidence: "high",
+                            entity_kind: "observation",
+                            entity_id: id,
+                            landed_workspace: lws,
+                            landed_project: lproj,
+                            expected_project: Some(eproj),
+                            cwd: None,
+                            session_id: Some(sess),
+                        });
+                    }
+                }
+
+                // Candidate sessions (cwd present) — resolved outside the conn.
+                let mut s_sql = String::from(
+                    "SELECT lower(hex(s.id)), s.workspace_id, s.project_id, wl.name, pl.name, s.cwd \
+                     FROM sessions s \
+                     JOIN workspaces wl ON wl.id = s.workspace_id \
+                     JOIN projects pl ON pl.id = s.project_id \
+                     WHERE s.cwd IS NOT NULL",
+                );
+                if scoped {
+                    s_sql.push_str(" AND s.workspace_id = ? AND s.project_id = ?");
+                }
+                let mut candidates: Vec<Candidate> = Vec::new();
+                {
+                    let mut stmt = conn.prepare(&s_sql)?;
+                    let rows = stmt.query_map(params_from_iter(scope_params.iter()), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Vec<u8>>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                        ))
+                    })?;
+                    for r in rows {
+                        let (id, ws_b, proj_b, lws, lproj, cwd) = r?;
+                        candidates.push((
+                            id,
+                            WorkspaceId::from_slice(&ws_b)?,
+                            ProjectId::from_slice(&proj_b)?,
+                            lws,
+                            lproj,
+                            cwd,
+                        ));
+                    }
+                }
+
+                let mut p_sql = String::from(
+                    "SELECT workspace_id, id, name, repo_path \
+                     FROM projects \
+                     WHERE repo_path IS NOT NULL \
+                       AND length(repo_path) > 1 \
+                       AND repo_path NOT LIKE '%/'",
+                );
+                if scoped {
+                    p_sql.push_str(" AND workspace_id = ?");
+                }
+                p_sql.push_str(" ORDER BY length(repo_path) DESC");
+                let mut prefixes: Vec<Prefix> = Vec::new();
+                {
+                    let mut stmt = conn.prepare(&p_sql)?;
+                    if scoped {
+                        let rows = stmt.query_map(params_from_iter(scope_params.iter().take(1)), |row| {
+                            Ok((
+                                row.get::<_, Vec<u8>>(0)?,
+                                row.get::<_, Vec<u8>>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                            ))
+                        })?;
+                        for r in rows {
+                            let (ws_b, proj_b, name, repo_path) = r?;
+                            if has_trailing_path_separator(&repo_path) {
+                                continue;
+                            }
+                            let repo_path = normalize_cwd(&repo_path).into_owned();
+                            if repo_path.len() <= 1
+                                || !is_safe_cwd_for_prefix_match(&repo_path)
+                                || home.as_deref() == Some(repo_path.as_str())
+                            {
+                                continue;
+                            }
+                            prefixes.push((
+                                WorkspaceId::from_slice(&ws_b)?,
+                                ProjectId::from_slice(&proj_b)?,
+                                name,
+                                repo_path,
+                            ));
+                        }
+                    } else {
+                        let rows = stmt.query_map([], |row| {
+                            Ok((
+                                row.get::<_, Vec<u8>>(0)?,
+                                row.get::<_, Vec<u8>>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                            ))
+                        })?;
+                        for r in rows {
+                            let (ws_b, proj_b, name, repo_path) = r?;
+                            if has_trailing_path_separator(&repo_path) {
+                                continue;
+                            }
+                            let repo_path = normalize_cwd(&repo_path).into_owned();
+                            if repo_path.len() <= 1
+                                || !is_safe_cwd_for_prefix_match(&repo_path)
+                                || home.as_deref() == Some(repo_path.as_str())
+                            {
+                                continue;
+                            }
+                            prefixes.push((
+                                WorkspaceId::from_slice(&ws_b)?,
+                                ProjectId::from_slice(&proj_b)?,
+                                name,
+                                repo_path,
+                            ));
+                        }
+                    }
+                }
+
+                Ok((findings, candidates, prefixes))
+            })
+            .await?;
+
+        // CHECK A: resolve each session's cwd against preloaded valid prefixes
+        // and flag a bucket mismatch.
+        for (id, ws, landed_proj, landed_ws_name, landed_proj_name, cwd) in candidates {
+            let cwd_norm = normalize_cwd(&cwd).into_owned();
+            if !is_safe_cwd_for_prefix_match(&cwd_norm) {
+                continue;
+            }
+            let resolved = prefixes.iter().find(|(prefix_ws, _, _, repo_path)| {
+                *prefix_ws == ws && cwd_within(repo_path, &cwd_norm)
+            });
+            if let Some((_, resolved_proj, resolved_name, _)) = resolved
+                && *resolved_proj != landed_proj
+            {
+                findings.push(ContaminationFinding {
+                    check: "session_wrong_bucket",
+                    confidence: "high",
+                    entity_kind: "session",
+                    entity_id: id,
+                    landed_workspace: landed_ws_name,
+                    landed_project: landed_proj_name,
+                    expected_project: Some(resolved_name.clone()),
+                    cwd: Some(cwd),
+                    session_id: None,
+                });
+            }
+        }
+
+        let summary = ContaminationSummary {
+            sessions_misbucketed: findings
+                .iter()
+                .filter(|f| f.check == "session_wrong_bucket")
+                .count(),
+            observations_drifted: findings
+                .iter()
+                .filter(|f| f.check == "observation_session_drift")
+                .count(),
+        };
+        Ok(ContaminationReport { summary, findings })
     }
 
     /// Return aggregate counts for the `status` view.
@@ -1842,6 +4065,66 @@ impl ReaderPool {
         })
         .await
     }
+
+    // ── user lookups ────────────────────────────────────────────────
+
+    /// Hot path for the auth middleware: hash the incoming bearer token,
+    /// look up the matching row, and return the user iff their token is
+    /// active (`token_expired_at IS NULL`).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error. Returns `Ok(None)` when no row
+    /// matches the hash (either no such user, or the token was expired).
+    pub async fn find_active_user_by_token_hash(
+        &self,
+        token_hash: [u8; TOKEN_HASH_LEN],
+    ) -> StoreResult<Option<User>> {
+        self.with_conn(move |conn| crate::users::find_active_user_by_token_hash(conn, &token_hash))
+            .await
+    }
+
+    /// Look up a user by exact-match username. Used by admin endpoints
+    /// that accept username on the wire (`expire`, `revive`,
+    /// `rotate-token`).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn find_user_by_username(&self, username: String) -> StoreResult<Option<User>> {
+        self.with_conn(move |conn| crate::users::find_user_by_username(conn, &username))
+            .await
+    }
+
+    /// Look up a user by id. **Returns even users whose token is expired**
+    /// — this is the attribution-display path (a page authored by alice
+    /// must still render "alice" after her token has been expired).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn find_user_by_id(&self, id: UserId) -> StoreResult<Option<User>> {
+        self.with_conn(move |conn| crate::users::find_user_by_id(conn, id))
+            .await
+    }
+
+    /// All registered users, ordered by `created_at` ascending. Includes
+    /// users whose token is expired (the CLI surfaces the active/expired
+    /// flag from `token_expired_at`).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_users(&self) -> StoreResult<Vec<User>> {
+        self.with_conn(crate::users::list_users).await
+    }
+}
+
+/// Map a `(workspace, project, path, title, kind)` row to a [`HealthPage`].
+fn health_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HealthPage> {
+    Ok(HealthPage {
+        workspace: row.get(0)?,
+        project: row.get(1)?,
+        path: row.get(2)?,
+        title: row.get(3)?,
+        kind: row.get(4)?,
+    })
 }
 
 fn page_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<PageMeta>> {
@@ -1857,6 +4140,17 @@ fn page_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<P
     let created_us: i64 = row.get(9)?;
     let updated_us: i64 = row.get(10)?;
     let supersedes: Option<String> = row.get(11)?;
+    // P1.7: author columns LEFT JOIN'd from `users`. NULL when the
+    // page was written anonymously / by root, or when the user row
+    // has been hard-deleted (FK `ON DELETE SET NULL`).
+    let author_username: Option<String> = row.get(12)?;
+    let author_name: Option<String> = row.get(13)?;
+    let author_email: Option<String> = row.get(14)?;
+    let author = author_username.map(|username| PageAuthor {
+        username,
+        name: author_name,
+        email: author_email,
+    });
 
     let workspace_id = WorkspaceId::from_slice(&ws_id_bytes)
         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, 0))?;
@@ -1883,6 +4177,7 @@ fn page_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<P
         created_at,
         updated_at,
         supersedes,
+        author,
     }))
 }
 
@@ -1892,16 +4187,20 @@ fn row_to_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<O
     let workspace_bytes: Vec<u8> = row.get(2)?;
     let project_bytes: Vec<u8> = row.get(3)?;
     let kind_str: String = row.get(4)?;
-    let title: String = row.get(5)?;
-    let body: String = row.get(6)?;
-    let importance: i64 = row.get(7)?;
-    let created_us: i64 = row.get(8)?;
+    let extension: Option<String> = row.get(5)?;
+    let source_event: Option<String> = row.get(6)?;
+    let title: String = row.get(7)?;
+    let body: String = row.get(8)?;
+    let importance: i64 = row.get(9)?;
+    let created_us: i64 = row.get(10)?;
     Ok(materialise_observation(
         id_bytes,
         session_bytes,
         workspace_bytes,
         project_bytes,
         kind_str,
+        extension,
+        source_event,
         title,
         body,
         importance,
@@ -1916,6 +4215,8 @@ fn materialise_observation(
     workspace_bytes: Vec<u8>,
     project_bytes: Vec<u8>,
     kind_str: String,
+    extension: Option<String>,
+    source_event: Option<String>,
     title: String,
     body: String,
     importance: i64,
@@ -1929,6 +4230,8 @@ fn materialise_observation(
         kind: kind_str
             .parse::<ObservationKind>()
             .map_err(StoreError::from)?,
+        extension,
+        source_event,
         title,
         body,
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -2083,6 +4386,206 @@ fn materialise_decay_candidate(
     })
 }
 
+fn auto_improve_group_counts(
+    conn: &Connection,
+    column: &str,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    since_created_at: i64,
+    extra_where: Option<&str>,
+) -> rusqlite::Result<Vec<AutoImproveTelemetryCount>> {
+    let learning_filter = "kind NOT IN ('curator_report', 'auto_improve_report')";
+    let filter = extra_where.unwrap_or(learning_filter);
+    let sql = format!(
+        "SELECT COALESCE({column}, '(none)') AS key, COUNT(*) AS count
+         FROM auto_improve_proposals
+         WHERE workspace_id = ?1 AND project_id = ?2 AND staged_at >= ?3 AND {filter}
+         GROUP BY key ORDER BY count DESC, key ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            since_created_at
+        ],
+        telemetry_count_from_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn auto_improve_rejection_group_counts(
+    conn: &Connection,
+    expr: &str,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    since_created_at: i64,
+    limit: i64,
+) -> rusqlite::Result<Vec<AutoImproveTelemetryCount>> {
+    let sql = format!(
+        "SELECT {expr} AS key, COUNT(*) AS count
+         FROM auto_improve_rejections r
+         LEFT JOIN auto_improve_proposals p ON p.id = r.source_proposal_id
+         WHERE r.workspace_id = ?1 AND r.project_id = ?2 AND r.created_at >= ?3
+           AND (r.source_proposal_id IS NULL OR COALESCE(p.kind, '') NOT IN ('curator_report', 'auto_improve_report'))
+         GROUP BY key ORDER BY count DESC, key ASC LIMIT ?4"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            since_created_at,
+            limit
+        ],
+        telemetry_count_from_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn auto_improve_repeated_rejection_fingerprints(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    since_created_at: i64,
+    limit: i64,
+) -> rusqlite::Result<Vec<AutoImproveTelemetryCount>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.normalized_fingerprint AS key, COUNT(*) AS count
+         FROM auto_improve_rejections r
+         LEFT JOIN auto_improve_proposals p ON p.id = r.source_proposal_id
+         WHERE r.workspace_id = ?1 AND r.project_id = ?2 AND r.created_at >= ?3
+           AND (r.source_proposal_id IS NULL OR COALESCE(p.kind, '') NOT IN ('curator_report', 'auto_improve_report'))
+         GROUP BY normalized_fingerprint HAVING count > 1
+         ORDER BY count DESC, key ASC LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            since_created_at,
+            limit
+        ],
+        telemetry_count_from_row,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn telemetry_count_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AutoImproveTelemetryCount> {
+    let count: i64 = row.get(1)?;
+    Ok(AutoImproveTelemetryCount {
+        key: row.get(0)?,
+        count: usize::try_from(count).unwrap_or(usize::MAX),
+    })
+}
+
+/// Normalize a cwd for comparison: treat Windows backslashes as path
+/// separators and trim trailing separators while keeping a bare root as `/`.
+/// Pure and string-only; it does not touch the filesystem.
+fn normalize_cwd(p: &str) -> std::borrow::Cow<'_, str> {
+    let replaced = if p.contains('\\') {
+        std::borrow::Cow::Owned(p.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(p)
+    };
+    let trimmed = replaced.trim_end_matches('/');
+    if trimmed.is_empty() {
+        std::borrow::Cow::Borrowed("/")
+    } else if trimmed.len() == replaced.len() {
+        replaced
+    } else {
+        std::borrow::Cow::Owned(trimmed.to_string())
+    }
+}
+
+/// True when `descendant` is the same directory as `ancestor` or nested
+/// below it, with component-boundary awareness: `/repo` contains
+/// `/repo/api` but neither `/repo-other` nor `/repository`. Inputs are
+/// normalized first. Pure; no SQL `LIKE`, so `%`/`_` in a path cannot act
+/// as wildcards.
+fn cwd_within(ancestor: &str, descendant: &str) -> bool {
+    let a = normalize_cwd(ancestor);
+    let d = normalize_cwd(descendant);
+    if a == d {
+        return true;
+    }
+    if a == "/" {
+        // Root is an ancestor of every other absolute path.
+        return d.starts_with('/') && d.len() > 1;
+    }
+    // Byte-prefix plus a `/` boundary right after it. `starts_with` is
+    // byte-exact and `/` is ASCII, so this is UTF-8 safe.
+    d.starts_with(a.as_ref()) && d.as_bytes().get(a.len()) == Some(&b'/')
+}
+
+fn is_handoff_candidate(h: &Handoff, cwd_filter: Option<&str>) -> bool {
+    // Manual handoffs (memory_handoff_begin always sets from_session_id = None)
+    // are project-wide and always candidates, whatever cwd they carry. Only auto
+    // SessionEnd handoffs are cwd-path-boundary scoped. This makes "a manual
+    // handoff always beats the auto one" deterministic on from_session_id,
+    // instead of relying on a manual handoff happening to have a NULL cwd.
+    if h.from_session_id.is_none() {
+        return true;
+    }
+    match (cwd_filter, h.cwd.as_deref()) {
+        // Project-wide read: every open handoff is a candidate.
+        (None, _) => true,
+        // No stored cwd: treat as project-wide.
+        (_, None) => true,
+        // cwd-bearing auto handoffs match by path-boundary.
+        (Some(session_cwd), Some(handoff_cwd)) => cwd_within(handoff_cwd, session_cwd),
+    }
+}
+
+fn handoff_selection_key(h: &Handoff) -> (bool, usize, Timestamp) {
+    let manual = h.from_session_id.is_none();
+    // cwd specificity discriminates only AUTO handoffs (most specific subdir
+    // wins). For manual handoffs it must be neutral so the NEWEST manual wins,
+    // not whichever happens to carry the longest cwd. Normalize before counting
+    // so legacy `/repo/` rows do not outrank equivalent `/repo` rows.
+    let auto_specificity = if manual {
+        0
+    } else {
+        h.cwd.as_deref().map_or(0, |cwd| normalize_cwd(cwd).len())
+    };
+    (
+        manual,           // manual beats auto
+        auto_specificity, // most specific auto cwd
+        h.created_at,     // newest
+    )
+}
+
+fn prefer_handoff(a: &Handoff, b: &Handoff) -> std::cmp::Ordering {
+    handoff_selection_key(a).cmp(&handoff_selection_key(b))
+}
+
+/// Pick the handoff to deliver from a project's open handoffs.
+///
+/// See [`ReaderPool::latest_open_handoff`] for the full contract: manual handoffs
+/// are project-wide, auto handoffs are filtered by cwd path-boundary, and a
+/// manual handoff always beats an auto one, then most specific cwd, then newest.
+#[cfg(test)]
+fn select_open_handoff(candidates: Vec<Handoff>, cwd_filter: Option<&str>) -> Option<Handoff> {
+    candidates
+        .into_iter()
+        .filter(|h| is_handoff_candidate(h, cwd_filter))
+        .max_by(prefer_handoff)
+}
+
 fn row_to_handoff(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<Handoff>> {
     let id_bytes: Vec<u8> = row.get(0)?;
     let ws_bytes: Vec<u8> = row.get(1)?;
@@ -2206,22 +4709,57 @@ fn count_project(
     Ok(u64::try_from(n.unwrap_or(0)).unwrap_or(0))
 }
 
-fn normalize_fts_query(query: &str) -> String {
-    query
-        .split_whitespace()
-        .map(|token| {
-            if should_quote_fts_token(token) {
-                format!("\"{}\"", token.replace('"', "\"\""))
-            } else {
-                token.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Cross-project link degree for a project: `(dependents, dependencies)`.
+/// `dependents` = distinct other projects whose pages link into this one;
+/// `dependencies` = distinct other projects this one links out to. Counts
+/// resolved links only (`to_page_id` is set); project ids are globally
+/// unique, so a bare `!= project_id` excludes self across all workspaces.
+fn cross_project_degree(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+) -> StoreResult<(u64, u64)> {
+    let dependents: Option<i64> = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT fp.project_id) \
+             FROM links l \
+             JOIN pages tp ON tp.id = l.to_page_id \
+                 AND tp.workspace_id = ?1 AND tp.project_id = ?2 AND tp.is_latest = 1 \
+             JOIN pages fp ON fp.id = l.from_page_id AND fp.is_latest = 1 \
+             WHERE fp.project_id != ?2",
+            params![workspace_id.as_bytes(), project_id.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let dependencies: Option<i64> = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT tp.project_id) \
+             FROM links l \
+             JOIN pages fp ON fp.id = l.from_page_id \
+                 AND fp.workspace_id = ?1 AND fp.project_id = ?2 AND fp.is_latest = 1 \
+             JOIN pages tp ON tp.id = l.to_page_id AND tp.is_latest = 1 \
+             WHERE tp.project_id != ?2",
+            params![workspace_id.as_bytes(), project_id.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok((
+        u64::try_from(dependents.unwrap_or(0)).unwrap_or(0),
+        u64::try_from(dependencies.unwrap_or(0)).unwrap_or(0),
+    ))
 }
 
-fn should_quote_fts_token(token: &str) -> bool {
-    token.contains('-') && !(token.starts_with('"') && token.ends_with('"'))
+fn count_workspace(conn: &Connection, sql: &str, workspace_id: WorkspaceId) -> StoreResult<u64> {
+    let n: Option<i64> = conn
+        .query_row(sql, params![workspace_id.as_bytes()], |row| row.get(0))
+        .optional()?;
+    Ok(u64::try_from(n.unwrap_or(0)).unwrap_or(0))
+}
+
+fn normalize_fts_query(query: &str) -> String {
+    // Delegates to prepare_fts5_query: neutralises `word:` column syntax and
+    // quotes tokens so `-` / `*` are not FTS5 operators.
+    prepare_fts5_query(query)
 }
 
 /// Count rows in a time-bounded window. Used by [`ReaderPool::briefing`]
@@ -2276,6 +4814,34 @@ fn window_activity_project(
     })
 }
 
+fn window_activity_workspace(
+    conn: &Connection,
+    days: u32,
+    cutoff_us: i64,
+    workspace_id: WorkspaceId,
+) -> StoreResult<ActivityWindow> {
+    let count_since = |sql: &str| -> StoreResult<u64> {
+        let n: Option<i64> = conn
+            .query_row(sql, params![workspace_id.as_bytes(), cutoff_us], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(u64::try_from(n.unwrap_or(0)).unwrap_or(0))
+    };
+    Ok(ActivityWindow {
+        days,
+        sessions: count_since(
+            "SELECT COUNT(*) FROM sessions WHERE workspace_id = ?1 AND started_at > ?2",
+        )?,
+        observations: count_since(
+            "SELECT COUNT(*) FROM observations WHERE workspace_id = ?1 AND created_at > ?2",
+        )?,
+        pages_updated: count_since(
+            "SELECT COUNT(*) FROM pages WHERE workspace_id = ?1 AND is_latest = 1 AND updated_at > ?2",
+        )?,
+    })
+}
+
 /// Materialise one row from the briefing's recent-pages / rules queries
 /// into a [`BriefingPage`]. The row shape is `(path, title, kind,
 /// updated_at_us)` — all queries above MUST select those columns in
@@ -2299,6 +4865,28 @@ fn briefing_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResu
         }))
 }
 
+/// Reject cwds that can't safely participate in a `repo_path` prefix
+/// match. Trailing slash is already trimmed by the caller; this catches:
+/// empty / single-slash / dot-segments (a `/foo/../bar` resolved-by-LIKE
+/// could match a stored `/foo` parent the cwd doesn't logically belong
+/// to, since LIKE doesn't normalise paths). Treats any failure as "no
+/// match" so the caller falls through to the safe create-by-basename path.
+fn is_safe_cwd_for_prefix_match(cwd: &str) -> bool {
+    if cwd.is_empty() || cwd == "/" {
+        return false;
+    }
+    for segment in cwd.split('/') {
+        if segment == "." || segment == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_trailing_path_separator(path: &str) -> bool {
+    path.len() > 1 && path.ends_with(['/', '\\'])
+}
+
 fn checkout(inner: &Inner) -> StoreResult<Connection> {
     if let Some(conn) = inner.pool.lock().pop() {
         return Ok(conn);
@@ -2320,4 +4908,435 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
     let conn = Connection::open_with_flags(path, flags)?;
     conn.pragma_update(None, "busy_timeout", 5_000)?;
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Store;
+
+    use ai_memory_core::{
+        AgentKind, Handoff, HandoffId, HandoffState, NewHandoff, ProjectId, SessionId, WorkspaceId,
+    };
+
+    /// Build an open handoff for the pure-selection tests. `manual` toggles
+    /// the manual (`from_session_id == None`) vs auto distinction; `t` is the
+    /// creation time in microseconds; `summary` doubles as a label to assert
+    /// which handoff won.
+    fn handoff(summary: &str, cwd: Option<&str>, manual: bool, t: i64) -> Handoff {
+        Handoff {
+            id: HandoffId::new(),
+            workspace_id: WorkspaceId::new(),
+            project_id: ProjectId::new(),
+            from_session_id: if manual { None } else { Some(SessionId::new()) },
+            from_agent: AgentKind::ClaudeCode,
+            to_agent: None,
+            cwd: cwd.map(str::to_string),
+            summary: summary.to_string(),
+            open_questions: vec![],
+            next_steps: vec![],
+            files_touched: vec![],
+            state: HandoffState::Open,
+            created_at: jiff::Timestamp::from_microsecond(t).unwrap(),
+            accepted_by: None,
+            accepted_at: None,
+            accepted_by_session: None,
+        }
+    }
+
+    fn pick(candidates: Vec<Handoff>, cwd: Option<&str>) -> String {
+        super::select_open_handoff(candidates, cwd).map_or_else(|| "—".to_string(), |h| h.summary)
+    }
+
+    #[test]
+    fn cwd_within_respects_component_boundaries() {
+        use super::cwd_within;
+        assert!(cwd_within("/repo", "/repo"));
+        assert!(cwd_within("/repo", "/repo/api"));
+        assert!(cwd_within("/repo", "/repo/api/v2"));
+        assert!(cwd_within("/repo/", "/repo/api")); // trailing slash normalized
+        assert!(cwd_within("/", "/anything/here"));
+        assert!(!cwd_within("/repo", "/repo-other")); // sibling, not descendant
+        assert!(!cwd_within("/repo", "/repository")); // longer name, not a child
+        assert!(!cwd_within("/repo/api", "/repo")); // parent is not within child
+    }
+
+    #[test]
+    fn cwd_within_handles_windows_backslash_boundaries() {
+        use super::cwd_within;
+        assert!(cwd_within(r"C:\repo", r"C:\repo\api"));
+        assert!(cwd_within(r"C:\repo\", r"C:\repo\api"));
+        assert!(!cwd_within(r"C:\repo", r"C:\repo-other"));
+    }
+
+    // The realistic scenario matrix (see the cwd the SessionEnd hook injects):
+    // a manual handoff is cwd=NULL, an auto handoff carries the session cwd.
+
+    #[test]
+    fn handoff_manual_beats_auto_same_dir() {
+        // The reported bug: a detailed manual handoff must win over the vague
+        // SessionEnd auto handoff even though the auto one is newer.
+        let c = vec![
+            handoff("MAN-detail", None, true, 1),
+            handoff("auto-vague", Some("/repo"), false, 2),
+        ];
+        assert_eq!(pick(c, Some("/repo")), "MAN-detail");
+    }
+
+    #[test]
+    fn handoff_auto_reaches_subdir() {
+        let c = vec![handoff("auto", Some("/repo"), false, 1)];
+        assert_eq!(pick(c, Some("/repo/api")), "auto");
+    }
+
+    #[test]
+    fn handoff_manual_survives_from_subdir() {
+        let c = vec![
+            handoff("MAN-detail", None, true, 1),
+            handoff("auto-vague", Some("/repo"), false, 2),
+        ];
+        assert_eq!(pick(c, Some("/repo/api")), "MAN-detail");
+    }
+
+    #[test]
+    fn handoff_tolerates_trailing_slash_in_session_cwd() {
+        let c = vec![handoff("auto", Some("/repo"), false, 1)];
+        assert_eq!(pick(c, Some("/repo/")), "auto");
+    }
+
+    #[test]
+    fn handoff_lone_manual_is_delivered() {
+        let c = vec![handoff("MAN", None, true, 1)];
+        assert_eq!(pick(c, Some("/repo")), "MAN");
+    }
+
+    #[test]
+    fn handoff_newest_manual_wins_even_if_older_manual_has_cwd() {
+        // An older manual that happens to carry a cwd must NOT outrank the
+        // newest manual just because its cwd string is longer. The cwd
+        // specificity tiebreak applies only to auto handoffs; among manuals the
+        // newest wins. (Regression seen in real data: a cwd-bearing manual was
+        // delivered ahead of the newer cwd-less one.)
+        let c = vec![
+            handoff(
+                "old-with-cwd",
+                Some("/var/home/luka/Trabalho/waba/bsp-core"),
+                true,
+                1,
+            ),
+            handoff("newest-null", None, true, 2),
+        ];
+        assert_eq!(
+            pick(c, Some("/var/home/luka/Trabalho/waba/bsp-core")),
+            "newest-null"
+        );
+    }
+
+    #[test]
+    fn handoff_manual_with_nonmatching_cwd_still_beats_auto() {
+        // Even if the model passed a cwd on the manual handoff that does not
+        // match the next session's dir, the manual handoff is project-wide and
+        // still wins over the auto one. Deterministic on from_session_id, not
+        // on the manual handoff happening to have a NULL cwd.
+        let c = vec![
+            handoff("MAN", Some("/some/other/place"), true, 1),
+            handoff("auto", Some("/repo"), false, 2),
+        ];
+        assert_eq!(pick(c, Some("/repo")), "MAN");
+    }
+
+    #[test]
+    fn handoff_sibling_subdirs_do_not_leak() {
+        // A /mono/web session must not receive the /mono/api handoff, even
+        // though that sibling handoff is newer.
+        let c = vec![
+            handoff("web", Some("/mono/web"), false, 1),
+            handoff("api", Some("/mono/api"), false, 2),
+        ];
+        assert_eq!(pick(c, Some("/mono/web")), "web");
+    }
+
+    #[test]
+    fn handoff_dangerous_prefix_never_matches() {
+        let c = vec![handoff("repo", Some("/repo"), false, 1)];
+        assert_eq!(pick(c, Some("/repo-other")), "—");
+    }
+
+    #[test]
+    fn handoff_most_specific_ancestor_wins() {
+        let c = vec![
+            handoff("a", Some("/a"), false, 2),
+            handoff("ab", Some("/a/b"), false, 1),
+        ];
+        assert_eq!(pick(c, Some("/a/b/c")), "ab");
+    }
+
+    #[test]
+    fn handoff_legacy_trailing_slash_does_not_beat_newer_equivalent_auto() {
+        let c = vec![
+            handoff("old-slash", Some("/repo/"), false, 1),
+            handoff("new-no-slash", Some("/repo"), false, 2),
+        ];
+        assert_eq!(pick(c, Some("/repo/api")), "new-no-slash");
+    }
+
+    #[test]
+    fn handoff_wildcard_characters_are_literal_path_components() {
+        let c = vec![
+            handoff("percent", Some("/repo/%"), false, 2),
+            handoff("underscore", Some("/repo/_x"), false, 3),
+            handoff("repo", Some("/repo"), false, 1),
+        ];
+        assert_eq!(pick(c.clone(), Some("/repo/abc")), "repo");
+        assert_eq!(pick(c, Some("/repo/ax")), "repo");
+    }
+
+    #[test]
+    fn handoff_parent_session_does_not_inherit_deep_handoff() {
+        // A handoff left deep in /repo/api is not delivered to a /repo session.
+        let c = vec![handoff("deep", Some("/repo/api"), false, 1)];
+        assert_eq!(pick(c, Some("/repo")), "—");
+    }
+
+    #[test]
+    fn handoff_none_filter_is_project_wide() {
+        // The web overview passes no cwd: every open handoff is a candidate,
+        // manual still preferred.
+        let c = vec![
+            handoff("auto-deep", Some("/repo/api"), false, 1),
+            handoff("MAN", None, true, 2),
+        ];
+        assert_eq!(pick(c, None), "MAN");
+    }
+
+    #[tokio::test]
+    async fn latest_open_handoff_preserves_workspace_project_isolation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws_a = store.writer.get_or_create_workspace("a").await.unwrap();
+        let ws_b = store.writer.get_or_create_workspace("b").await.unwrap();
+        let proj_a = store
+            .writer
+            .get_or_create_project(ws_a, "same-name", None)
+            .await
+            .unwrap();
+        let proj_b = store
+            .writer
+            .get_or_create_project(ws_b, "same-name", None)
+            .await
+            .unwrap();
+
+        store
+            .writer
+            .insert_handoff(NewHandoff {
+                workspace_id: ws_b,
+                project_id: proj_b,
+                from_session_id: None,
+                from_agent: AgentKind::ClaudeCode,
+                to_agent: None,
+                cwd: None,
+                summary: "wrong workspace".into(),
+                open_questions: vec![],
+                next_steps: vec![],
+                files_touched: vec![],
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_handoff(NewHandoff {
+                workspace_id: ws_a,
+                project_id: proj_a,
+                from_session_id: None,
+                from_agent: AgentKind::ClaudeCode,
+                to_agent: None,
+                cwd: None,
+                summary: "right project".into(),
+                open_questions: vec![],
+                next_steps: vec![],
+                files_touched: vec![],
+            })
+            .await
+            .unwrap();
+
+        let handoff = store
+            .reader
+            .latest_open_handoff(ws_a, proj_a, Some("/repo".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(handoff.summary, "right project");
+    }
+
+    /// A stored `repo_path` equal to the operator's `$HOME` must never be
+    /// prefix-matched: such a row would be a catch-all parent for every
+    /// project beneath the home directory. A normal nested repo under
+    /// `$HOME` must still match.
+    #[tokio::test]
+    async fn prefix_match_skips_home_dir_but_keeps_nested_repo() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        // A "$HOME catch-all" project whose repo_path is the home dir.
+        store
+            .writer
+            .get_or_create_project(ws, "home", Some(String::from("/home/tester")))
+            .await
+            .unwrap();
+        // A real nested repo beneath the home dir.
+        let app_id = store
+            .writer
+            .get_or_create_project(ws, "app", Some(String::from("/home/tester/projects/app")))
+            .await
+            .unwrap();
+
+        // A cwd somewhere under $HOME but not under any real repo must NOT
+        // resolve to the $HOME catch-all row.
+        let matched = store
+            .reader
+            .find_project_by_cwd_prefix(
+                ws,
+                String::from("/home/tester/random/dir"),
+                Some("/home/tester"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matched, None,
+            "a stored repo_path equal to $HOME must never be prefix-matched"
+        );
+
+        // A cwd inside a genuine nested repo still resolves to that repo.
+        let matched = store
+            .reader
+            .find_project_by_cwd_prefix(
+                ws,
+                String::from("/home/tester/projects/app/src"),
+                Some("/home/tester"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matched.map(|(id, _)| id),
+            Some(app_id),
+            "a genuine nested repo under $HOME must still prefix-match"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefix_match_treats_percent_and_underscore_as_literal_path_bytes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let literal_id = store
+            .writer
+            .get_or_create_project(
+                ws,
+                "literal",
+                Some(String::from("/tmp/ai_memory_%literal/repo_under")),
+            )
+            .await
+            .unwrap();
+
+        let matched = store
+            .reader
+            .find_project_by_cwd_prefix(
+                ws,
+                String::from("/tmp/ai_memory_%literal/repo_under/src"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(matched.map(|(id, _)| id), Some(literal_id));
+
+        let widened = store
+            .reader
+            .find_project_by_cwd_prefix(
+                ws,
+                String::from("/tmp/aiXmemory_Aliteral/repoXunder/src"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(widened, None, "wildcards in repo_path must stay literal");
+    }
+
+    #[tokio::test]
+    async fn prefix_match_handles_legacy_windows_backslash_repo_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project_id = ProjectId::new();
+        let conn =
+            rusqlite::Connection::open(tmp.path().join("db").join(crate::DB_FILENAME)).unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, workspace_id, name, repo_path, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                project_id.as_bytes(),
+                ws.as_bytes(),
+                "app",
+                r"C:\Users\tester\app",
+                jiff::Timestamp::now().as_microsecond()
+            ],
+        )
+        .unwrap();
+
+        let matched = store
+            .reader
+            .find_project_by_cwd_prefix(
+                ws,
+                String::from("C:/Users/tester/app/crates/core"),
+                Some(r"C:\Users\tester"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(matched.map(|(id, _)| id), Some(project_id));
+    }
+
+    #[tokio::test]
+    async fn prefix_match_ignores_legacy_trailing_separator_repo_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project_id = ProjectId::new();
+        let conn =
+            rusqlite::Connection::open(tmp.path().join("db").join(crate::DB_FILENAME)).unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, workspace_id, name, repo_path, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                project_id.as_bytes(),
+                ws.as_bytes(),
+                "legacy-trailing",
+                "/repo/foo/",
+                jiff::Timestamp::now().as_microsecond()
+            ],
+        )
+        .unwrap();
+
+        let matched = store
+            .reader
+            .find_project_by_cwd_prefix(ws, String::from("/repo/foo/bar"), None)
+            .await
+            .unwrap();
+
+        assert_eq!(matched, None, "legacy trailing separator must not match");
+    }
 }

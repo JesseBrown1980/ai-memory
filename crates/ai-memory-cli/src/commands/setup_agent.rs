@@ -36,9 +36,11 @@ use anyhow::{Context, Result, bail};
 
 use crate::cli::{AgentChoice, SetupAgentArgs};
 use crate::commands::render_shared::{
-    CLAUDE_CODE_EVENTS, build_claude_code_payload, hook_script_for_current_platform,
+    ANTIGRAVITY_LIFECYCLE_EVENTS, ANTIGRAVITY_TOOL_EVENTS, CODEX_PROFILE, CURSOR_PROFILE,
+    GEMINI_PROFILE, build_claude_code_payload, build_grok_payload,
+    hook_script_for_current_platform,
 };
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_SERVER_URL};
 
 /// Run the `setup-agent` subcommand.
 ///
@@ -47,25 +49,25 @@ use crate::config::Config;
 /// destination directory can't be created, any script copy fails,
 /// or the JSON config can't be serialised.
 pub fn run(config: &Config, args: SetupAgentArgs) -> Result<()> {
+    let server_url = if args.server_url == DEFAULT_SERVER_URL && config.server_url_configured() {
+        normalise_hook_server_url(&config.server_url)
+    } else {
+        normalise_hook_server_url(&args.server_url)
+    };
     let args = SetupAgentArgs {
+        server_url,
         auth_token: args.auth_token.or_else(|| config.auth.bearer_token.clone()),
         ..args
     };
     if matches!(
         args.agent,
-        AgentChoice::OpenCode | AgentChoice::Omp | AgentChoice::Openclaw
+        AgentChoice::OpenCode | AgentChoice::Pi | AgentChoice::Omp | AgentChoice::Openclaw
     ) {
-        emit_extension_setup_hint(&args);
+        emit_extension_setup_hint(&args)?;
         return Ok(());
     }
-    let agent_sub = match args.agent {
-        AgentChoice::ClaudeCode => "claude-code",
-        AgentChoice::Codex => "codex",
-        AgentChoice::Cursor => "cursor",
-        AgentChoice::GeminiCli => "gemini-cli",
-        AgentChoice::OpenCode => unreachable!("opencode handled above"),
-        AgentChoice::Omp => unreachable!("omp handled above"),
-        AgentChoice::Openclaw => unreachable!("openclaw handled above"),
+    let Some(agent_sub) = args.agent.script_hook_subdir() else {
+        bail!("internal: generated integration should have returned before staging hooks")
     };
 
     let source = resolve_source(args.source.as_deref(), agent_sub)?;
@@ -120,19 +122,32 @@ pub fn run(config: &Config, args: SetupAgentArgs) -> Result<()> {
 
     match args.agent {
         AgentChoice::ClaudeCode => emit_claude_code(&emit_root, &args)?,
-        AgentChoice::Codex | AgentChoice::Cursor | AgentChoice::GeminiCli => {
-            emit_other(&emit_root, agent_sub, &args);
+        AgentChoice::Grok => emit_grok(&emit_root, &args)?,
+        AgentChoice::Codex => emit_other(&emit_root, agent_sub, &args, &[CODEX_PROFILE.events]),
+        AgentChoice::Cursor => emit_other(&emit_root, agent_sub, &args, &[CURSOR_PROFILE.events]),
+        AgentChoice::GeminiCli => {
+            emit_other(&emit_root, agent_sub, &args, &[GEMINI_PROFILE.events]);
         }
-        AgentChoice::OpenCode => unreachable!("opencode handled above"),
-        AgentChoice::Omp => unreachable!("omp handled above"),
-        AgentChoice::Openclaw => {
-            unreachable!("openclaw handled by the generated-integration hint above");
+        AgentChoice::AntigravityCli => emit_other(
+            &emit_root,
+            agent_sub,
+            &args,
+            &[&ANTIGRAVITY_TOOL_EVENTS, &ANTIGRAVITY_LIFECYCLE_EVENTS],
+        ),
+        AgentChoice::OpenCode | AgentChoice::Pi | AgentChoice::Omp | AgentChoice::Openclaw => {
+            bail!(
+                "internal: generated integration should have returned before emitting staged hooks"
+            )
         }
     }
     Ok(())
 }
 
-fn emit_extension_setup_hint(args: &SetupAgentArgs) {
+fn normalise_hook_server_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+fn emit_extension_setup_hint(args: &SetupAgentArgs) -> Result<()> {
     let (label, agent, restart_note, mcp_client) = match args.agent {
         AgentChoice::OpenCode => (
             "OpenCode",
@@ -144,6 +159,12 @@ fn emit_extension_setup_hint(args: &SetupAgentArgs) {
             "OMP",
             "omp",
             "Then restart OMP so it loads ~/.omp/agent/extensions/ai-memory.ts.",
+            "omp",
+        ),
+        AgentChoice::Pi => (
+            "Pi",
+            "pi",
+            "Then restart Pi so it loads ~/.pi/agent/extensions/ai-memory.ts.",
             "pi",
         ),
         AgentChoice::Openclaw => (
@@ -152,7 +173,7 @@ fn emit_extension_setup_hint(args: &SetupAgentArgs) {
             "Then restart the OpenClaw gateway if it does not auto-restart after plugin install.",
             "openclaw",
         ),
-        _ => unreachable!("only generated-integration agents reach this hint"),
+        other => bail!("internal: {other:?} is not a generated-integration agent"),
     };
     println!("# {label} uses a TypeScript extension/plugin, not extracted shell scripts.");
     println!("# Install it directly instead:");
@@ -166,7 +187,14 @@ fn emit_extension_setup_hint(args: &SetupAgentArgs) {
     }
     println!();
     println!("{restart_note}");
-    println!("Also run `ai-memory install-mcp --client {mcp_client}` to wire MCP separately.");
+    if matches!(args.agent, AgentChoice::Pi) {
+        println!(
+            "MCP tools come through the same generated Pi bridge extension; no native mcp.json is written."
+        );
+    } else {
+        println!("Also run `ai-memory install-mcp --client {mcp_client}` to wire MCP separately.");
+    }
+    Ok(())
 }
 
 fn emit_claude_code(emit_root: &Path, args: &SetupAgentArgs) -> Result<()> {
@@ -189,7 +217,32 @@ fn emit_claude_code(emit_root: &Path, args: &SetupAgentArgs) -> Result<()> {
     Ok(())
 }
 
-fn emit_other(emit_root: &Path, label: &str, args: &SetupAgentArgs) {
+fn emit_grok(emit_root: &Path, args: &SetupAgentArgs) -> Result<()> {
+    let payload = build_grok_payload(emit_root, &args.server_url, args.auth_token.as_deref());
+    let serialized =
+        serde_json::to_string_pretty(&payload).context("serializing Grok hook config")?;
+    println!("# Grok Build CLI — write to ~/.grok/hooks/ai-memory.json");
+    println!("# Hook scripts (must be reachable from the host that runs Grok):");
+    println!("#   {}", emit_root.display());
+    println!("# AI-memory server: {}", args.server_url);
+    if args.auth_token.is_some() {
+        println!("# Auth: AI_MEMORY_AUTH_TOKEN embedded in each hook command below.");
+        println!("#       Treat ~/.grok/hooks/ai-memory.json as sensitive (chmod 600).");
+    }
+    println!("# NOTE: Grok ignores SessionStart stdout, so this config captures");
+    println!("#       lifecycle events but does not inject handoffs automatically.");
+    println!("#       Recover handoffs via the MCP memory_handoff_accept tool.");
+    println!();
+    println!("{serialized}");
+    Ok(())
+}
+
+fn emit_other(
+    emit_root: &Path,
+    label: &str,
+    args: &SetupAgentArgs,
+    event_lists: &[&[(&str, &str)]],
+) {
     // These clients have hook surfaces, but their print-mode config
     // snippets are intentionally conservative: apply-mode owns the
     // exact merge/plugin generation where ai-memory knows the format.
@@ -201,13 +254,23 @@ fn emit_other(emit_root: &Path, label: &str, args: &SetupAgentArgs) {
         println!("#       value you passed via --auth-token (not echoed).");
     }
     println!();
-    for (_, script) in CLAUDE_CODE_EVENTS {
-        let script = hook_script_for_current_platform(script);
-        println!("- {}", emit_root.join(script.as_ref()).display());
+    for path in event_script_paths(emit_root, event_lists) {
+        println!("- {}", path.display());
     }
     println!();
     println!("Set AI_MEMORY_HOOK_URL in each hook's environment to override the default.");
     println!("Also run `ai-memory install-mcp --client {label}` to wire MCP separately.");
+}
+
+fn event_script_paths(emit_root: &Path, event_lists: &[&[(&str, &str)]]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for events in event_lists {
+        for (_, script) in *events {
+            let script = hook_script_for_current_platform(script);
+            paths.push(emit_root.join(script.as_ref()));
+        }
+    }
+    paths
 }
 
 fn is_hook_script_file(path: &Path) -> bool {
@@ -250,22 +313,7 @@ fn copy_support_hook_scripts(source_dir: &Path, dest_dir: &Path) -> Result<()> {
 }
 
 fn resolve_source(explicit: Option<&Path>, sub: &str) -> Result<PathBuf> {
-    let candidates: Vec<PathBuf> = if let Some(p) = explicit {
-        vec![p.join(sub)]
-    } else {
-        let mut v = vec![
-            // Docker image lays them out under /usr/local/share/.
-            PathBuf::from(format!("/usr/local/share/ai-memory/hooks/{sub}")),
-        ];
-        // Repo-local fallback for `cargo run setup-agent` during dev.
-        if let Some(p) = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent()?.parent()?.parent().map(Path::to_path_buf))
-        {
-            v.push(p.join("hooks").join(sub));
-        }
-        v
-    };
+    let candidates = source_candidates(explicit, sub, std::env::current_exe().ok());
     for path in &candidates {
         if path.is_dir() {
             return Ok(path.clone());
@@ -275,4 +323,128 @@ fn resolve_source(explicit: Option<&Path>, sub: &str) -> Result<PathBuf> {
         "could not locate hook source bundle for {sub}. \
          Tried: {candidates:?}. Pass --source <dir> to override."
     );
+}
+
+/// Ordered directories to probe for the `<sub>` hook bundle.
+///
+/// `exe` is the running binary's path (`std::env::current_exe()`), threaded
+/// in so the derivation is unit-testable. An `explicit` `--source` is trusted
+/// verbatim; otherwise we try the packaged install locations plus two
+/// binary-relative spots:
+///   * `<exe_dir>/hooks/<sub>` — the **release tarball** ships `hooks/` right
+///     beside the binary (macOS/Windows/Linux archives), and
+///   * `<exe_dir>/../../hooks/<sub>` — `cargo run` from the repo, where the
+///     binary lives under `target/<profile>/`.
+///
+/// Without the binary-sibling entry the flat tarball layout was unreachable:
+/// from `/private/tmp/<dir>/ai-memory` the `parent×3` dev fallback derived a
+/// bogus `/private/hooks/<sub>` and discovery failed (issue #107).
+fn source_candidates(explicit: Option<&Path>, sub: &str, exe: Option<PathBuf>) -> Vec<PathBuf> {
+    if let Some(p) = explicit {
+        return vec![p.join(sub)];
+    }
+    let mut v = vec![
+        // Docker image lays them out under /usr/local/share/.
+        PathBuf::from(format!("/usr/local/share/ai-memory/hooks/{sub}")),
+        // Native Linux packages install hook sources under /usr/share.
+        PathBuf::from(format!("/usr/share/ai-memory/hooks/{sub}")),
+    ];
+    if let Some(exe) = exe {
+        // Release tarball: `hooks/` sits in the same dir as the binary.
+        if let Some(dir) = exe.parent() {
+            v.push(dir.join("hooks").join(sub));
+        }
+        // Repo-local fallback for `cargo run setup-agent` during dev:
+        // target/<profile>/<bin> → repo root.
+        if let Some(root) = exe.parent().and_then(Path::parent).and_then(Path::parent) {
+            v.push(root.join("hooks").join(sub));
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_candidates_include_binary_sibling_for_flat_tarball() {
+        // Flat release tarball: the binary and its `hooks/` bundle are
+        // extracted side by side. On macOS the path resolves under
+        // /private/..., which the old `parent×3` dev fallback turned into a
+        // bogus `/private/hooks/...` (issue #107).
+        let exe = PathBuf::from("/private/tmp/ai-memory-macos-aarch64/ai-memory");
+        let candidates = source_candidates(None, "claude-code", Some(exe));
+
+        assert!(
+            candidates.contains(&PathBuf::from(
+                "/private/tmp/ai-memory-macos-aarch64/hooks/claude-code"
+            )),
+            "binary-sibling hooks/ dir must be probed; got {candidates:?}"
+        );
+        // Packaged install locations still take precedence.
+        assert_eq!(
+            candidates[0],
+            PathBuf::from("/usr/local/share/ai-memory/hooks/claude-code")
+        );
+    }
+
+    #[test]
+    fn source_candidates_preserve_cargo_run_repo_root() {
+        // `cargo run`: target/<profile>/<bin> → repo root holds `hooks/`.
+        let exe = PathBuf::from("/home/dev/ai-memory/target/debug/ai-memory");
+        let candidates = source_candidates(None, "claude-code", Some(exe));
+        assert!(
+            candidates.contains(&PathBuf::from("/home/dev/ai-memory/hooks/claude-code")),
+            "repo-root hooks/ dir must still be probed; got {candidates:?}"
+        );
+    }
+
+    #[test]
+    fn source_candidates_honour_explicit_override() {
+        let candidates = source_candidates(Some(Path::new("/custom/src")), "codex", None);
+        assert_eq!(candidates, vec![PathBuf::from("/custom/src/codex")]);
+    }
+
+    #[test]
+    fn pi_setup_prints_extension_hint_without_copying() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let args = SetupAgentArgs {
+            agent: AgentChoice::Pi,
+            to: tmp.path().join("hooks"),
+            host_prefix: None,
+            server_url: "http://127.0.0.1:49374".into(),
+            auth_token: None,
+            source: Some(tmp.path().join("source")),
+        };
+
+        run(&Config::default(), args).unwrap();
+
+        assert!(!tmp.path().join("hooks").exists());
+    }
+
+    #[test]
+    fn manual_script_paths_use_agent_specific_events() {
+        let root = Path::new("/hooks/gemini-cli");
+        let paths = event_script_paths(root, &[GEMINI_PROFILE.events]);
+        let rendered = paths
+            .iter()
+            .map(|path| path.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(rendered.contains("session-start"));
+        assert!(rendered.contains("session-end"));
+        assert!(rendered.contains("pre-tool-use"));
+        assert!(rendered.contains("post-tool-use"));
+        assert!(rendered.contains("pre-compact"));
+        assert!(
+            !rendered.contains("user-prompt-submit"),
+            "Gemini has no UserPromptSubmit hook; setup-agent must not print Claude-only scripts"
+        );
+        assert!(
+            !rendered.contains("subagent-start") && !rendered.contains("subagent-stop"),
+            "Gemini has no subagent hook events; setup-agent must not print nonexistent scripts"
+        );
+    }
 }

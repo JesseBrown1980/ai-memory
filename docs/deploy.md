@@ -6,6 +6,16 @@ reachable on your LAN at `http://<host>:49374/mcp`, configured with
 your LLM/embedding API keys, with backups handled by whatever you
 already use for `/var/opt/docker/...`.
 
+If you want a native Linux service instead of Docker, use the Arch/AUR
+systemd path in [`docs/install.md`](install.md#arch-linux-native-packages-aur).
+That install mode uses `/var/lib/ai-memory` plus `/etc/ai-memory/` for the
+system service, or XDG user paths for the user service. The Docker deployment
+below remains `/data` inside the container and `/var/opt/docker/...` on the
+host.
+
+Published Docker images include `linux/amd64` and `linux/arm64` manifests, so
+homelab hosts on x86_64 and ARM64 can pull the same tag natively.
+
 ## What gets committed vs. what stays local
 
 The repo ships **templates only**. The real files with your homelab
@@ -90,22 +100,30 @@ curl -sI http://homelab:49374/handoff \
 **Then update every MCP client** to send the same token. `ai-memory
 install-mcp --client <name> --auth-token <token>` prints the exact
 snippet per client (Claude Code, Codex, OpenCode, Cursor, Claude
-Desktop, Gemini CLI, OpenClaw). The agent CLI sends an
+Desktop, Gemini CLI, OpenClaw, OMP / Oh My Pi, Antigravity CLI). The agent CLI sends an
 `Authorization: Bearer <token>` header on every call; ai-memory's
 middleware validates with a constant-time comparison.
 
 **Encrypted transport.** Plain HTTP on the LAN means anyone with a
-packet capture on the network can read the bearer token and the wiki
-content in transit. Two pragmatic ways to add TLS:
+packet capture can read the bearer token (and per-user tokens once
+multi-user mode is on) in transit. Add a TLS-terminating reverse
+proxy in front of ai-memory — Caddy with Let's Encrypt, Caddy with
+its internal CA, Cloudflare Tunnel, nginx, or external cert files —
+when you bind beyond loopback or turn on multi-user.
 
-| Option | When it fits |
-|---|---|
-| **Front with cloudflared** (your existing homelab tunnel) | You want to access ai-memory from outside the LAN too. cloudflared terminates TLS at Cloudflare's edge and tunnels to the container over HTTP. The bearer token still applies; Cloudflare provides the encryption + DDoS shield. Configure a new `--hostname ai-memory.your-domain.tld --url http://localhost:49374` route on the existing cloudflared instance. |
-| **Caddy reverse proxy** in a sibling container | You want LAN-only TLS without public DNS. Caddy auto-issues a self-signed cert with a tofu prompt the first time each client connects. Mount your homelab's CA cert into the container running each MCP client. |
+**See [`docs/https-via-proxy.md`](https-via-proxy.md)** for the full
+deployment guide, including:
 
-For most homelab use cases the bearer token alone over plain HTTP on
-a trusted LAN is acceptable. The token is what stops the LAN
-neighbour; TLS is what stops a packet-capture-with-a-laptop-on-the-WiFi.
+- When to add TLS and when to skip it (the loopback + stdio cases honestly don't need it).
+- Copy-paste docker compose templates in [`docker/compose.tls.caddy.yml`](../docker/compose.tls.caddy.yml) and [`docker/compose.tls.cloudflared.yml`](../docker/compose.tls.cloudflared.yml).
+- Per-OS trust-store install for the internal-CA path (the load-bearing manual step).
+- [Hosting under a subpath](https-via-proxy.md#hosting-under-a-subpath) via `--base-path` / `AI_MEMORY_BASE_PATH` when ai-memory shares a hostname with other apps.
+- The explicit "what can go wrong" sections so you don't ship security theatre by accident.
+
+For the single-user-on-loopback Quick Start, the bearer token alone
+remains acceptable — the token is what stops the LAN neighbour, and
+loopback is what stops the packet capture. TLS earns its keep once
+the deployment shape stops being "single user, single machine."
 
 ## Routine deploys
 
@@ -142,6 +160,8 @@ alternatives:
 | anthropic | `claude-haiku-4-5` | ~$0.02 | **Recommended default.** Best balance of speed, restraint, and classification quality. Not a reasoning model. |
 | openai-compat (OpenRouter) | `moonshotai/kimi-k2.6` | ~$0.013 | Reasoning model; latency ~2-3 min per consolidation. Fine because consolidation is fire-and-forget. |
 | openai | `gpt-5.4-mini` | ~$0.002 | Cheaper, faster alternative. Decent quality. |
+| openai-oauth | `gpt-5.5` | ChatGPT subscription | ChatGPT/Codex backend. Run `docker exec -it ai-memory ai-memory auth login openai-oauth` on the server host so `<data_dir>/auth.json` lands in the mounted data volume. |
+| copilot | `gpt-5.5` | GitHub Copilot subscription | GitHub Copilot Chat backend. Run `docker exec -it ai-memory ai-memory auth login copilot` on the server host or set `COPILOT_GITHUB_TOKEN`. |
 | gemini | `gemini-2.5-flash` | free tier covers personal use | Google hosted, native `responseSchema` structured output. Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`). |
 | openai-compat (Ollama) | `qwen3:32b` | $0 | Self-hosted. Set `AI_MEMORY_LLM_BASE_URL=http://host.docker.internal:11434/v1`. Quality depends on the model. |
 
@@ -151,10 +171,14 @@ alternatives:
 > responses with the strict-JSON consolidation prompt. If you must use one, turn
 > reasoning off.
 
-ai-memory's consolidator uses OpenAI's `json_schema` strict mode for
-structured output. Most modern models honour this, but if you switch
-to a niche local model, run a quick `ai-memory llm-test` (with a
-structured prompt) before trusting it.
+ai-memory's hosted OpenAI-family providers use `json_schema` strict mode for
+structured output. The OpenAI provider normalizes schemars output into
+OpenAI's supported subset (`additionalProperties: false`, complete `required`,
+generated enum `anyOf`, and plain `$ref` nodes). For `openai-compat` local or
+gateway endpoints, the tolerant parser stays the default; set
+`AI_MEMORY_LLM_COMPAT_STRICT=true` only after confirming the endpoint honours
+OpenAI-style `response_format=json_schema`. If you switch to a niche local
+model, run a quick `ai-memory llm-test` before trusting it.
 
 ## Backups
 
@@ -216,11 +240,17 @@ ssh "$SERVER" "tail -100 $DEPLOY_DIR/data/logs/ai-memory.log.$(date +%F)"
   `ai-memory status` healthcheck is failing. Most likely the data
   dir's permissions don't match the container's user (uid 1000). Fix
   with `sudo chown -R 1000:1000 $DEPLOY_DIR/data` on the host.
-- **Embedding mismatch refusing to start**: ai-memory refuses to boot
-  when the configured `(provider, model, dim)` for embeddings doesn't
-  match the stored pages' embeddings. Either revert the change or run
-  `ai-memory embed --reembed` (after starting with the old config or
-  doing a manual SQL fix) to migrate.
+- **Embedding mismatch after a model change**: startup logs a warning
+  when stored `(provider, model, dim)` triples differ from config.
+  Hybrid search ignores stale rows until they are re-embedded. Start
+  the server normally, then run `ai-memory embed --force` to rebuild
+  every project in the workspace, or add `--project <name>` to scope
+  the rebuild. Scheduled embedding backfill can also fill missing
+  rows when enabled.
+- **Provider failures**: `ai-memory status` reports passive LLM and
+  embedding health from the last real provider call. A fresh process
+  reports `unknown` until the server actually uses that role; it does
+  not probe providers or spend tokens for health reporting.
 - **Container restart loop**: check
   `docker logs ai-memory` - the `ai-memory starting` line at the top
   reports the resolved config; a missing required env var (e.g.

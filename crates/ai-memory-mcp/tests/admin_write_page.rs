@@ -22,12 +22,19 @@ async fn make_state(tmp: &TempDir) -> AdminState {
         reader: store.reader.clone(),
         wiki,
         llm: None,
+        auto_improve_require_approval: false,
+        auto_improve_review_config: Default::default(),
         embedder: None,
+        provider_health: ai_memory_llm::ProviderHealth::default(),
         decay_params: DecayParams::default(),
         data_dir: tmp.path().to_path_buf(),
         db_path,
         bind: "127.0.0.1:0".to_string(),
+        home_dir: None,
         bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        token_pepper: None,
+        active_project: ai_memory_core::ActiveProject::new(),
+        on_project_moved: None,
     }
 }
 

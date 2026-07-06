@@ -24,13 +24,20 @@ async fn make_admin_state(tmp: &TempDir) -> AdminState {
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
-        llm: None, // no LLM — dry-run path only
+        llm: None, // no LLM — bootstrap report path only
+        auto_improve_require_approval: false,
+        auto_improve_review_config: Default::default(),
         embedder: None,
+        provider_health: ai_memory_llm::ProviderHealth::default(),
         decay_params: DecayParams::default(),
         data_dir: tmp.path().to_path_buf(),
         db_path,
         bind: "127.0.0.1:0".to_string(),
+        home_dir: None,
         bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        token_pepper: None,
+        active_project: ai_memory_core::ActiveProject::new(),
+        on_project_moved: None,
     }
 }
 
@@ -95,6 +102,36 @@ async fn dry_run_returns_outcome_without_llm() {
     assert_eq!(outcome.pages_written.len(), 0, "dry-run writes no pages");
     assert_eq!(outcome.sources_collected, 3, "three sources were supplied");
     assert!(outcome.sources_sent <= outcome.sources_collected);
+    assert_eq!(outcome.llm_chunks, 1, "small bundle fits one chunk");
+}
+
+/// Client-side pre-prune count is preserved in the outcome.
+#[tokio::test]
+async fn dry_run_honours_sources_collected_hint() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_admin_state(&tmp).await;
+
+    let body = json!({
+        "workspace": "test-ws",
+        "project": "test-proj",
+        "sources": synthetic_sources(),
+        "sources_collected": 9_999,
+        "max_input_tokens": 50_000,
+        "dry_run": true,
+    });
+
+    let resp = post_bootstrap(state, body).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let outcome: BootstrapOutcome = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(outcome.sources_collected, 9_999);
+    assert_eq!(
+        outcome.sources_dropped,
+        9_999 - outcome.sources_sent,
+        "dropped must be collected minus sent"
+    );
 }
 
 /// When no LLM is configured and `dry_run=false`, the server returns
@@ -149,6 +186,25 @@ async fn empty_sources_returns_error() {
         StatusCode::OK,
         "empty sources must not succeed"
     );
+}
+
+/// A non-empty request that gets fully pruned by an impossibly small budget is
+/// still a validation failure, not a successful no-op bootstrap.
+#[tokio::test]
+async fn fully_pruned_sources_return_error() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_admin_state(&tmp).await;
+
+    let body = json!({
+        "workspace": "test-ws",
+        "project": "test-proj",
+        "sources": synthetic_sources(),
+        "max_input_tokens": 1,
+        "dry_run": true,
+    });
+
+    let resp = post_bootstrap(state, body).await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 /// The workspace + project are auto-created by the handler; posting the

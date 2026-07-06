@@ -8,15 +8,21 @@
 //! `tower::ServiceExt::oneshot`.
 
 use ai_memory_core::{
-    AgentKind, NewObservation, NewPage, NewSession, ObservationKind, PagePath, SessionId, Tier,
+    ActorContext, AgentKind, NewObservation, NewPage, NewSession, ObservationKind, PagePath,
+    SessionId, Tier,
 };
+use ai_memory_llm::SyntheticEmbedder;
 use ai_memory_mcp::{AdminState, admin_router};
-use ai_memory_store::{DecayParams, Store};
+use ai_memory_store::{
+    AutoImproveProposalOperation, AutoImproveProposalStatus, DecayParams, NewAutoImproveProposal,
+    StageAutoImproveRun, Store,
+};
 use ai_memory_wiki::Wiki;
 use ai_memory_wiki::WritePageRequest;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::json;
+use std::sync::Arc;
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -27,19 +33,28 @@ use tower::ServiceExt;
 /// Build a minimal `AdminState` with no LLM and no embedder.
 async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
     let store = Store::open(tmp.path()).unwrap();
-    let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+    let wiki = Wiki::new(tmp.path(), store.writer.clone())
+        .unwrap()
+        .with_store_reader(store.reader.clone());
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
         writer: store.writer.clone(),
         reader: store.reader.clone(),
         wiki,
         llm: None,
+        auto_improve_require_approval: false,
+        auto_improve_review_config: Default::default(),
         embedder: None,
+        provider_health: ai_memory_llm::ProviderHealth::default(),
         decay_params: DecayParams::default(),
         data_dir: tmp.path().to_path_buf(),
         db_path,
         bind: "127.0.0.1:0".to_string(),
+        home_dir: None,
         bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        token_pepper: None,
+        active_project: ai_memory_core::ActiveProject::new(),
+        on_project_moved: None,
     };
     (state, store)
 }
@@ -60,6 +75,244 @@ async fn post(state: AdminState, uri: &str, body: serde_json::Value) -> axum::re
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
     router.oneshot(req).await.unwrap()
+}
+
+async fn get(state: AdminState, uri: &str) -> axum::response::Response {
+    let router = admin_router(state);
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    router.oneshot(req).await.unwrap()
+}
+
+fn telemetry_stage_input(
+    ws: ai_memory_core::WorkspaceId,
+    proj: ai_memory_core::ProjectId,
+) -> StageAutoImproveRun {
+    StageAutoImproveRun {
+        workspace_id: ws,
+        project_id: proj,
+        session_id: None,
+        provider: Some("test".into()),
+        model: Some("test-model".into()),
+        summary: Some("test telemetry seed".into()),
+        warnings_json: serde_json::json!([]),
+        rejected_candidates_json: serde_json::json!([]),
+        config_json: serde_json::json!({}),
+        proposal_actor: ActorContext::default(),
+        proposals: vec![NewAutoImproveProposal {
+            operation: AutoImproveProposalOperation::Create,
+            target_path: PagePath::new("notes/telemetry.md").unwrap(),
+            kind: "note".into(),
+            title: "Telemetry seed".into(),
+            confidence: 0.9,
+            rationale: "seed report telemetry".into(),
+            evidence_json: serde_json::json!([]),
+            body_markdown: "# Telemetry".into(),
+            artifact_sha256: None,
+            edit_mode: None,
+            patch_json: None,
+            expected_base_body_sha256: None,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn auto_improve_report_returns_telemetry_without_creating_proposals() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .stage_auto_improve_run(telemetry_stage_input(ws, proj))
+        .await
+        .unwrap();
+    let before = store
+        .reader
+        .list_auto_improve_proposals(ws, proj, None, 50)
+        .await
+        .unwrap()
+        .len();
+
+    let resp = post(
+        state,
+        "/admin/auto-improve/report",
+        json!({ "workspace": "default", "project": "scratch", "since_days": 30, "limit": 3 }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert!(body["summary"].as_str().unwrap().contains("run(s)"));
+    assert_eq!(body["aggregate"]["run_count"].as_u64().unwrap(), 1);
+    assert_eq!(
+        body["aggregate"]["proposals_by_status"][0]["key"]
+            .as_str()
+            .unwrap(),
+        "pending"
+    );
+    assert_eq!(body["terminal_rates"]["denominator"].as_u64().unwrap(), 0);
+
+    let after = store
+        .reader
+        .list_auto_improve_proposals(ws, proj, None, 50)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(after, before, "report endpoint must not stage proposals");
+    let pending = store
+        .reader
+        .list_auto_improve_proposals(ws, proj, Some(AutoImproveProposalStatus::Pending), 50)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(pending, before);
+}
+
+#[tokio::test]
+async fn auto_improve_report_missing_scope_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+
+    let resp = post(
+        state,
+        "/admin/auto-improve/report",
+        json!({ "workspace": "default", "project": "missing" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn auto_improve_report_stage_creates_one_report_proposal_and_approval_writes_page() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+
+    let before = store
+        .reader
+        .list_auto_improve_proposals(ws, proj, None, 50)
+        .await
+        .unwrap()
+        .len();
+    let resp = post(
+        state.clone(),
+        "/admin/auto-improve/report",
+        json!({ "workspace": "default", "project": "scratch", "since_days": 30, "limit": 3, "stage": true }),
+    )
+    .await;
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let proposal_ids = body["proposal_ids"].as_array().unwrap();
+    assert_eq!(proposal_ids.len(), 1);
+    assert_eq!(body["sidecar_paths"].as_array().unwrap().len(), 1);
+
+    let proposals = store
+        .reader
+        .list_auto_improve_proposals(ws, proj, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(proposals.len(), before + 1);
+    let staged = proposals
+        .iter()
+        .find(|p| p.id.to_string() == proposal_ids[0].as_str().unwrap())
+        .unwrap();
+    assert_eq!(staged.status, AutoImproveProposalStatus::Pending);
+    assert_eq!(staged.kind, "auto_improve_report");
+    let target_path = staged.target_path.as_str().to_string();
+    assert!(target_path.starts_with("notes/auto-improve-report-"));
+    assert!(target_path.ends_with(".md"));
+    assert!(
+        store
+            .reader
+            .page_body_by_ids(ws, proj, &target_path)
+            .await
+            .unwrap()
+            .is_none(),
+        "staging must not write the target page before approval"
+    );
+
+    let approve_resp = post(
+        state.clone(),
+        &format!(
+            "/admin/pending-writes/{}/approve?workspace=default&project=scratch",
+            staged.id
+        ),
+        json!({}),
+    )
+    .await;
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+    let report_page = store
+        .reader
+        .page_body_by_ids(ws, proj, &target_path)
+        .await
+        .unwrap()
+        .expect("approval writes report page");
+    assert!(report_page.body.contains("# Auto-Improve Telemetry Report"));
+    assert_eq!(
+        store
+            .reader
+            .list_auto_improve_proposals(ws, proj, None, 50)
+            .await
+            .unwrap()
+            .len(),
+        before + 1,
+        "approval must not create extra proposals"
+    );
+
+    let telemetry_resp = post(
+        state,
+        "/admin/auto-improve/report",
+        json!({ "workspace": "default", "project": "scratch", "since_days": 30, "limit": 10 }),
+    )
+    .await;
+    assert_eq!(telemetry_resp.status(), StatusCode::OK);
+    let telemetry = body_json(telemetry_resp).await;
+    let maintenance = telemetry["aggregate"]["maintenance_proposals_by_kind"]
+        .as_array()
+        .unwrap();
+    assert!(maintenance.iter().any(|row| {
+        row["key"].as_str() == Some("auto_improve_report") && row["count"].as_u64() == Some(1)
+    }));
+    assert_eq!(
+        telemetry["aggregate"]["proposals_by_kind"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "report proposals are maintenance, not learning proposals"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -98,6 +351,8 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
             workspace_id: ws,
             project_id: scratch,
             kind: ObservationKind::UserPrompt,
+            extension: None,
+            source_event: None,
             title: "alpha prompt".into(),
             body: "".into(),
             importance: 5,
@@ -124,6 +379,8 @@ async fn seed_sessions_for_reorg(store: &Store) -> (SessionId, SessionId) {
             workspace_id: ws,
             project_id: scratch,
             kind: ObservationKind::UserPrompt,
+            extension: None,
+            source_event: None,
             title: "beta prompt".into(),
             body: "".into(),
             importance: 5,
@@ -183,6 +440,117 @@ async fn reorg_live_moves_sessions() {
 }
 
 #[tokio::test]
+async fn reorg_does_not_store_nongit_cwd_as_repo_path() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_sessions_for_reorg(&store).await;
+
+    let resp = post(state, "/admin/reorg", json!({ "dry_run": false })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let scopes = store.reader.list_all_scopes().await.unwrap();
+    for project_name in ["alpha-repo", "beta-repo"] {
+        let scope = scopes
+            .iter()
+            .find(|s| s.workspace_name == "default" && s.project_name == project_name)
+            .unwrap_or_else(|| panic!("missing reorg-created project {project_name}"));
+        assert_eq!(
+            scope.repo_path, None,
+            "admin reorg must not turn non-git cwd into catch-all repo_path for {project_name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reorg_live_graveyards_only_default_workspace_pages() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_sessions_for_reorg(&store).await;
+
+    let default_ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let default_proj = store
+        .writer
+        .get_or_create_project(default_ws, "scratch", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(NewPage {
+            workspace_id: default_ws,
+            project_id: default_proj,
+            path: PagePath::new("notes/default-latest.md").unwrap(),
+            title: "Default latest".into(),
+            body: "default workspace page should be graveyarded".into(),
+            tier: Tier::Semantic,
+            frontmatter_json: serde_json::json!({}),
+            pinned: false,
+            links: Vec::new(),
+            author_id: None,
+        })
+        .await
+        .unwrap();
+
+    let sibling_ws = store
+        .writer
+        .get_or_create_workspace("sibling")
+        .await
+        .unwrap();
+    let sibling_proj = store
+        .writer
+        .get_or_create_project(sibling_ws, "scratch", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(NewPage {
+            workspace_id: sibling_ws,
+            project_id: sibling_proj,
+            path: PagePath::new("notes/sibling-latest.md").unwrap(),
+            title: "Sibling latest".into(),
+            body: "sibling workspace page must remain latest".into(),
+            tier: Tier::Semantic,
+            frontmatter_json: serde_json::json!({}),
+            pinned: false,
+            links: Vec::new(),
+            author_id: None,
+        })
+        .await
+        .unwrap();
+
+    let resp = post(state, "/admin/reorg", json!({ "dry_run": false })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let body = body_json(resp).await;
+    assert_eq!(body["summary"]["pages_graveyarded"].as_u64().unwrap(), 1);
+
+    let default_hits = store
+        .reader
+        .recent_pages_for_project(default_ws, default_proj, 10)
+        .await
+        .unwrap();
+    assert!(
+        default_hits.is_empty(),
+        "default workspace latest page should be graveyarded"
+    );
+
+    let sibling_hits = store
+        .reader
+        .recent_pages_for_project(sibling_ws, sibling_proj, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        sibling_hits.len(),
+        1,
+        "sibling workspace latest page must survive default reorg"
+    );
+    assert_eq!(sibling_hits[0].path.as_str(), "notes/sibling-latest.md");
+}
+
+#[tokio::test]
 async fn reorg_empty_store_returns_empty_plan() {
     let tmp = TempDir::new().unwrap();
     let (state, _store) = make_state(&tmp).await;
@@ -226,6 +594,7 @@ async fn lint_dry_run_returns_lint_report_shape() {
             frontmatter_json: serde_json::json!({}),
             pinned: false,
             links: Vec::new(),
+            author_id: None,
         })
         .await
         .unwrap();
@@ -258,7 +627,17 @@ async fn lint_dry_run_returns_lint_report_shape() {
 #[tokio::test]
 async fn forget_sweep_dry_run_returns_sweep_report_shape() {
     let tmp = TempDir::new().unwrap();
-    let (state, _store) = make_state(&tmp).await;
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
 
     let resp = post(
         state,
@@ -322,6 +701,125 @@ async fn embed_without_embedder_returns_503() {
     );
 }
 
+#[tokio::test]
+async fn embed_missing_project_scope_does_not_create_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let (mut state, store) = make_state(&tmp).await;
+    state.embedder = Some(Arc::new(SyntheticEmbedder::new(64)));
+
+    let resp = post(
+        state,
+        "/admin/embed",
+        json!({
+            "workspace": "missing",
+            "project": "ghost",
+            "reembed": false,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let missing_ws = store
+        .reader
+        .find_workspace("missing".to_string())
+        .await
+        .unwrap();
+    assert!(
+        missing_ws.is_none(),
+        "embed must not create a missing workspace"
+    );
+}
+
+#[tokio::test]
+async fn embed_all_projects_rebuilds_workspace_projects() {
+    let tmp = TempDir::new().unwrap();
+    let (mut state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let alpha = store
+        .writer
+        .get_or_create_project(ws, "alpha", None)
+        .await
+        .unwrap();
+    let beta = store
+        .writer
+        .get_or_create_project(ws, "beta", None)
+        .await
+        .unwrap();
+
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: alpha,
+            path: PagePath::new("notes/a.md").unwrap(),
+            frontmatter: serde_json::json!({"title": "A", "tier": "semantic"}),
+            body: "alpha content".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("A".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+        })
+        .await
+        .unwrap();
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: beta,
+            path: PagePath::new("notes/b.md").unwrap(),
+            frontmatter: serde_json::json!({"title": "B", "tier": "semantic"}),
+            body: "beta content".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("B".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+        })
+        .await
+        .unwrap();
+
+    state.embedder = Some(Arc::new(SyntheticEmbedder::new(64)));
+    let resp = post(
+        state,
+        "/admin/embed",
+        json!({
+            "workspace": "default",
+            "reembed": true,
+            "all_projects": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let body = body_json(resp).await;
+    assert_eq!(body["embedded"].as_u64().unwrap(), 2, "{body}");
+    assert_eq!(
+        store
+            .reader
+            .embedded_page_ids(ws, alpha, "synthetic".into(), "bag-of-words-v1".into(), 64)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .reader
+            .embedded_page_ids(ws, beta, "synthetic".into(), "bag-of-words-v1".into(), 64)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 // ---------------------------------------------------------------------------
 // commit
 // ---------------------------------------------------------------------------
@@ -372,6 +870,9 @@ async fn commit_with_new_page_returns_committed_true_and_40char_oid() {
             tier: Tier::Semantic,
             pinned: false,
             title: Some("Commit test".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
         })
         .await
         .unwrap();
@@ -390,4 +891,95 @@ async fn commit_with_new_page_returns_committed_true_and_40char_oid() {
         oid.chars().all(|c| c.is_ascii_hexdigit()),
         "oid must be all hex digits: {oid}"
     );
+}
+
+#[tokio::test]
+async fn checkpoints_list_and_restore_page_round_trip() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let path = PagePath::new("notes/recover.md").unwrap();
+
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: path.clone(),
+            frontmatter: serde_json::json!({"title": "Recover", "tier": "semantic"}),
+            body: "old body".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("Recover".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+        })
+        .await
+        .unwrap();
+    let old_oid = state.wiki.commit_all("old checkpoint").unwrap().unwrap();
+
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: path.clone(),
+            frontmatter: serde_json::json!({"title": "Recover", "tier": "semantic"}),
+            body: "new body".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("Recover".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+        })
+        .await
+        .unwrap();
+    state.wiki.commit_all("new checkpoint").unwrap().unwrap();
+
+    let resp = get(state.clone(), "/admin/checkpoints?limit=5").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let checkpoints = body_json(resp).await;
+    assert!(
+        checkpoints
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["summary"] == "old checkpoint")),
+        "expected old checkpoint in list: {checkpoints}"
+    );
+
+    let resp = post(
+        state.clone(),
+        "/admin/restore-page",
+        json!({
+            "workspace": "default",
+            "project": "scratch",
+            "path": "notes/recover.md",
+            "rev": old_oid.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["path"], "notes/recover.md");
+    assert_eq!(body["restored_from"], old_oid.to_string());
+
+    let md = state.wiki.read_page(ws, proj, &path).unwrap();
+    assert_eq!(md.body, "old body");
+    let stored = store
+        .reader
+        .page_body_by_ids(ws, proj, "notes/recover.md")
+        .await
+        .unwrap()
+        .expect("restored page should be indexed");
+    assert_eq!(stored.body, "old body");
 }

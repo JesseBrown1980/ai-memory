@@ -4,7 +4,7 @@
 //! 1. Writing a page through `Wiki::write_page` with an embedder
 //!    attached actually persists an embedding row.
 //! 2. The hybrid RRF path returns sensible results.
-//! 3. The refuse-on-mismatch check flags heterogeneous
+//! 3. The mismatch diagnostic query flags heterogeneous
 //!    `(provider, model, dim)` triples.
 //!
 //! The test uses [`SyntheticEmbedder`] — a deterministic bag-of-words
@@ -65,6 +65,9 @@ async fn m9_embeddings_roundtrip_via_synthetic() {
             tier: Tier::Semantic,
             pinned: false,
             title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
         })
         .await
         .expect("write page");
@@ -92,7 +95,7 @@ async fn m9_embeddings_roundtrip_via_synthetic() {
         );
     }
 
-    // 2. Refuse-on-mismatch reports stale triples.
+    // 2. Mismatch diagnostics report stale triples.
     let mismatch_with_wrong_dim = store
         .reader
         .embedding_meta_for_mismatch(
@@ -125,7 +128,7 @@ async fn m9_embeddings_roundtrip_via_synthetic() {
 
     // 3. Hybrid search end-to-end.
     let q = "karpathy compile artifact";
-    let qv = embedder.embed(q).await.expect("embed query");
+    let qv = embedder.embed_query(q).await.expect("embed query");
     let hybrid_hits = store
         .reader
         .hybrid_search(
@@ -182,6 +185,9 @@ async fn m9_embeddings_roundtrip_via_synthetic() {
         tier: Tier::Semantic,
         pinned: false,
         title: None,
+        admission_ctx: None,
+        author_id: None,
+        actor: ai_memory_core::ActorContext::anonymous(),
     })
     .await
     .expect("rewrite page");

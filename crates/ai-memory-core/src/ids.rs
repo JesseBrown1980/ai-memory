@@ -83,13 +83,16 @@ id_newtype!(pub SessionId, "Identifier for a single agent run.");
 id_newtype!(pub ObservationId, "Identifier for a single observation captured during a session.");
 id_newtype!(pub PageId, "Identifier for a single wiki page version.");
 id_newtype!(pub HandoffId, "Identifier for a cross-agent handoff record.");
+id_newtype!(pub UserId, "Identifier for a registered user (multi-user attribution; see [`crate::actor`]).");
+id_newtype!(pub AutoImproveRunId, "Identifier for one auto-improvement review run.");
+id_newtype!(pub AutoImproveProposalId, "Identifier for one staged auto-improvement proposal.");
 
 /// Relative path of a page within the wiki tree.
 ///
 /// Always uses `/` as the separator (POSIX-style), normalised on construction.
 /// Never starts with a slash; never contains `..` or `.` components. This
 /// invariant lets the store treat paths as flat keys without re-validating.
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PagePath(String);
 
@@ -186,8 +189,15 @@ pub enum AgentKind {
     /// OpenClaw personal AI gateway.
     #[serde(rename = "openclaw", alias = "open-claw")]
     OpenClaw,
-    /// Oh My Pi (`omp`) / Pi-compatible coding agent.
+    /// Google Antigravity CLI (`agy`).
+    AntigravityCli,
+    /// Oh My Pi (`omp`) coding agent.
     Omp,
+    /// Pi coding agent.
+    #[serde(rename = "pi")]
+    Pi,
+    /// xAI Grok Build CLI (`grok`).
+    Grok,
     /// Anything else (manual capture, future agents).
     Other,
 }
@@ -204,7 +214,10 @@ impl AgentKind {
             Self::GeminiCli => "gemini-cli",
             Self::ClaudeDesktop => "claude-desktop",
             Self::OpenClaw => "openclaw",
+            Self::AntigravityCli => "antigravity-cli",
             Self::Omp => "omp",
+            Self::Pi => "pi",
+            Self::Grok => "grok",
             Self::Other => "other",
         }
     }
@@ -222,9 +235,30 @@ impl AgentKind {
             "gemini-cli" | "gemini" => Self::GeminiCli,
             "claude-desktop" | "claude_desktop" => Self::ClaudeDesktop,
             "openclaw" | "open-claw" => Self::OpenClaw,
-            "omp" | "pi" | "oh-my-pi" => Self::Omp,
+            "antigravity-cli" | "antigravity" | "agy" => Self::AntigravityCli,
+            "pi" => Self::Pi,
+            "omp" | "oh-my-pi" => Self::Omp,
+            "grok" => Self::Grok,
             _ => Self::Other,
         }
+    }
+
+    /// Whether this agent injects the native `session-start` hook's stdout
+    /// into the resuming session as context. Agents that consume it return
+    /// `true` (Claude Code reads `hookSpecificOutput.additionalContext`).
+    ///
+    /// Grok ignores hook stdout on `SessionStart` (per Grok's hooks docs:
+    /// "For events like SessionStart or PostToolUse, stdout is ignored"), so
+    /// the native hook must NOT fetch the handoff for it: the fetch is
+    /// **destructive** (the server marks the handoff accepted) and the result
+    /// would be discarded — silently losing the handoff. For such agents the
+    /// handoff stays available on demand via the MCP `memory_handoff_accept`
+    /// tool. Unknown future agents return `false` until we know their
+    /// SessionStart stdout semantics; accepting a handoff is single-use and
+    /// should fail safe.
+    #[must_use]
+    pub fn session_start_injects_handoff(self) -> bool {
+        !matches!(self, Self::Grok | Self::Other)
     }
 }
 
@@ -251,6 +285,26 @@ mod tests {
     fn page_path_rejects_dot_segments() {
         assert!(PagePath::new("a/./b").is_err());
         assert!(PagePath::new("a/../b").is_err());
+    }
+
+    #[test]
+    fn agent_kind_grok_round_trips() {
+        assert_eq!(AgentKind::Grok.as_str(), "grok");
+        assert_eq!(AgentKind::from_wire("grok"), AgentKind::Grok);
+        // serde uses rename_all = "kebab-case" → "grok".
+        assert_eq!(serde_json::to_string(&AgentKind::Grok).unwrap(), "\"grok\"");
+        assert_eq!(
+            serde_json::from_str::<AgentKind>("\"grok\"").unwrap(),
+            AgentKind::Grok
+        );
+        // Unknown tags still degrade to Other.
+        assert_eq!(AgentKind::from_wire("grok-2"), AgentKind::Other);
+        // Grok cannot inject the session-start handoff (ignores hook stdout);
+        // every other agent can.
+        assert!(!AgentKind::Grok.session_start_injects_handoff());
+        assert!(AgentKind::ClaudeCode.session_start_injects_handoff());
+        assert!(AgentKind::Codex.session_start_injects_handoff());
+        assert!(!AgentKind::Other.session_start_injects_handoff());
     }
 
     #[test]
@@ -297,6 +351,17 @@ mod tests {
 
         let omp = serde_json::to_string(&AgentKind::Omp).unwrap();
         assert_eq!(omp, "\"omp\"");
+        assert_eq!(AgentKind::from_wire("omp"), AgentKind::Omp);
+        assert_eq!(AgentKind::from_wire("oh-my-pi"), AgentKind::Omp);
+
+        let pi = serde_json::to_string(&AgentKind::Pi).unwrap();
+        assert_eq!(pi, "\"pi\"");
+        assert_eq!(AgentKind::Pi.as_str(), "pi");
+        assert_eq!(AgentKind::from_wire("pi"), AgentKind::Pi);
+        assert_eq!(
+            serde_json::from_str::<AgentKind>(&pi).unwrap(),
+            AgentKind::Pi
+        );
 
         let openclaw = serde_json::to_string(&AgentKind::OpenClaw).unwrap();
         assert_eq!(openclaw, "\"openclaw\"");
@@ -304,5 +369,8 @@ mod tests {
             serde_json::from_str::<AgentKind>("\"open-claw\"").unwrap(),
             AgentKind::OpenClaw
         );
+
+        let antigravity = serde_json::to_string(&AgentKind::AntigravityCli).unwrap();
+        assert_eq!(antigravity, "\"antigravity-cli\"");
     }
 }

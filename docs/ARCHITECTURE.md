@@ -7,8 +7,8 @@
 ## Purpose
 
 ai-memory is a single Rust binary that gives AI coding agents (Claude
-Code, OpenAI Codex, Cursor, Gemini CLI, OpenClaw, OpenCode, OMP, and
-MCP-capable clients) long-term memory shared across CLIs.
+Code, OpenAI Codex, Cursor, Gemini CLI, Antigravity CLI, Grok Build CLI,
+OpenClaw, OpenCode, OMP, and MCP-capable clients) long-term memory shared across CLIs.
 Quit one mid-task; open another in the same directory; continue. No
 manual `write_note` ceremony, no copy-pasting summaries between
 sessions.
@@ -22,84 +22,103 @@ markdown stays the source of truth.
 
 ## Data flow
 
-```
-                ┌──────────────────────┐
-                │ Claude Code / Codex  │
-                │ Cursor / Gemini CLI  │
-                │ OpenClaw / OpenCode  │
-                │ OMP                  │
-                └──────────┬───────────┘
-   lifecycle hooks         │  stdio
-   (fire-and-forget HTTP)  ▼
-                ┌────────────────────────────────────────────┐
-                │   ai-memory serve  (one binary)            │
-                │ ┌────────────────┐  ┌────────────────────┐ │
-                │ │  /hook router  │  │ MCP server (rmcp)  │ │
-                │ │ (ai-memory-    │  │ stdio + streamable │ │
-                │ │  hooks)        │  │ HTTP /mcp          │ │
-                │ └────────┬───────┘  └─────────┬──────────┘ │
-                │          │ sanitize           │ tools/call │
-                │          ▼                    ▼            │
-                │       ┌────────────────────────────┐       │
-                │       │  WriterHandle (mpsc)       │       │
-                │       │  single dedicated thread,  │       │
-                │       │  one rusqlite Connection,  │       │
-                │       │  WAL mode, busy_timeout 5s │       │
-                │       └────────┬───────────┬───────┘       │
-                │                │           │               │
-                │  ┌─────────────▼──┐  ┌────▼──────────────┐ │
-                │  │ markdown wiki/ │  │ SQLite db/        │ │
-                │  │ (source of     │  │ memory.sqlite     │ │
-                │  │ truth + git)   │  │ (derived index)   │ │
-                │  └────────────────┘  │  - pages + FTS5   │ │
-                │           ▲          │  - observations   │ │
-                │ watcher   │          │  - handoffs       │ │
-                │ ▼─────────┘          │  - page_embeddings│ │
-                │   reconciliation     │  - audit_log      │ │
-                │   every 30s          └───────────────────┘ │
-                └────────────────────────────────────────────┘
-                  ▲                                       ▲
-                  │     scheduled / on-demand jobs        │
-            ┌─────┴───────────┐                  ┌────────┴─────┐
-            │ ai-memory       │                  │ ai-memory    │
-            │ consolidate     │                  │ forget-sweep │
-            │ (LLM-driven)    │                  │ (M8 decay)   │
-            └─────────────────┘                  └──────────────┘
-            ┌─────────────────┐                  ┌──────────────┐
-            │ ai-memory lint  │                  │ ai-memory    │
-            │ (rule + LLM)    │                  │ embed (M9    │
-            └─────────────────┘                  │ backfill)    │
-                                                 └──────────────┘
-```
+![ai-memory architecture overview](architecture-overview.svg)
+
+Solid arrows are request, read, and write paths. Dashed arrows are
+background reconciliation or provider-backed maintenance. The core invariant is
+unchanged: the markdown wiki is the source of truth, and SQLite is the derived
+index for search, sessions, observations, handoffs, audit, and embeddings.
+Auto-improvement sits on the provider-backed maintenance side: the server
+schedules reviews for newly completed sessions in every project, records
+validated proposals in the pending-writes audit trail, and auto-approves them
+through the normal wiki write path by default. Scheduler ticks are
+non-overlapping; long all-project review passes delay the next tick instead of
+starting another copy. Scheduling and approval are separate. Admins can set
+`[auto_improve.scheduler] enabled = false` to stop background review, or
+`[auto_improve] require_approval = true` to leave scheduled and manual proposals
+pending for review. Operators can additionally set `[auto_improve.eval]` to run
+a project-supplied executable gate for selected proposal prefixes after LLM
+validation and before staging/approval; it is disabled by default and never runs
+from hook paths.
 
 **Steady-state loop:**
 
 1. Agent CLI emits a lifecycle hook (SessionStart, UserPromptSubmit,
-   PostToolUse, …) → vendored shell script `curl`s the event JSON to
-   `POST /hook` with a sub-second timeout. Agent never blocks; saturated
-   servers return HTTP 429 instead of queueing unbounded work.
+   PostToolUse, …). Shell-script hooks `curl` event JSON to `POST /hook`
+   with a short timeout. Native `ai-memory hook --event ...` commands spool
+   events locally, do a short bounded cleanup at session start, and hand
+   session-end delivery to a detached lock-aware `hook-drain` helper;
+   high-latency operators can raise the drain/handoff/background caps with
+   minute-based env vars.
+   Agent hot paths never block on the network; saturated servers return HTTP
+   429 instead of queueing unbounded work.
 2. Server's hook router sanitises the payload (the only path from
    untrusted text into the store), assigns an [`ObservationKind`], and
    enqueues a `WriteCmd` to the writer actor. `log.md` gets an
    appended `## [YYYY-MM-DDTHH:MM:SSZ] <event> | <title>` line.
-3. On `SessionEnd`, the server synthesises a `sessions/<id>.md`
-   summary page (rule-based, no LLM) and opens a `Handoff` row for the
-   next agent. Auto-commits the wiki.
+3. On true `SessionEnd` events, the server synthesises a
+   `sessions/<id>.md` summary page (rule-based, no LLM) and opens a
+   `Handoff` row for the next agent. Auto-commits the wiki. Clients
+   without a true session-end hook (currently Antigravity CLI) should call
+   `memory_handoff_begin` before quitting when a handoff is needed.
 4. When `AI_MEMORY_LLM_PROVIDER` is set, `memory_consolidate` rewrites
    that summary into a richer durable page or fans out into a
    multi-page batch under `concepts/`, `decisions/`, `gotchas/`.
-5. `memory_query` answers via FTS5 + link-neighbour RRF; when an
+5. When an LLM provider is configured, the auto-improvement scheduler reviews
+   newly completed sessions across all projects outside hook latency. It records validated
+   `concepts/`, `decisions/`, `gotchas/`, `procedures/`, and `_rules/` proposals
+   in the pending-writes audit trail, then approves them through the wiki
+   mutation path by default. The scheduler initializes a per-project first-run
+   watermark so historical sessions are not processed automatically on upgrade,
+   then records per-session claims before LLM work so failed scheduled reviews do
+   not retry forever. Explicit CLI/admin/MCP auto-improve calls use the same
+   pipeline for targeted reruns or catch-up. With `[auto_improve]
+   require_approval = true`, scheduled and manual proposals remain pending until
+   explicit pending-writes approval. If `[auto_improve.eval] enabled = true`,
+   targeted proposals (default `_rules/` and `procedures/`) must pass the
+   configured executable JSON contract before they are staged; failures become
+   rejected candidates/rejection-buffer entries rather than wiki writes.
+6. `memory_query` answers via FTS5 + link-neighbour RRF; when an
    embedder is configured, vector cosine over `page_embeddings` joins
    the same RRF. If compiled wiki pages miss entirely, bounded raw
    observation FTS returns fallback `raw_hits`. Page hits bump
    `access_count` + `last_accessed_at` - the M8 reinforcement term.
-6. The forget sweep runs on demand and on the server's `[maintenance]`
+7. The forget sweep runs on demand and on the server's `[maintenance]`
    schedule: pages with `retention < cold_threshold` are soft-deleted;
    soft-deletions older than `hard_delete_after_days` with no subsequent
    access get purged. Semantic / pinned / freshly-touched pages survive.
-7. Backups: `ai-memory backup --to <tarball>` uses SQLite's online
+8. Backups: `ai-memory backup --to <tarball>` uses SQLite's online
    backup API so the source stays writable; `ai-memory restore`
    reverses. Or: `git push` the wiki dir + `rsync` the data dir.
+
+## Hook event vocabulary
+
+The core observation vocabulary is a closed set of agent lifecycle
+events. Hook bridges may accept client-specific aliases, but storage
+normalises them to exactly one of these `ObservationKind` values:
+
+| Stored kind | Semantics |
+|---|---|
+| `session-start` | Agent session began; cwd/model/session identity captured. |
+| `user-prompt` | User submitted prompt text to the agent. |
+| `pre-tool-use` | Agent is about to call a tool. |
+| `post-tool-use` | Agent finished a tool call. |
+| `pre-compact` | Agent is about to compact or compress its context. |
+| `notification` | Agent emitted a notification-style event. |
+| `stop` | Agent finished an interactive turn or stopped naturally. |
+| `session-end` | Agent session ended; summary/handoff path may run. |
+| `other` | Unknown or unsupported hook event. |
+
+Unknown events do **not** expand the enum and, by default, leave no
+source-event metadata in storage; they collapse to `other`. Third-party
+integrations that need their own vocabulary can opt in by sending
+`extension=<namespace>` on `/hook`. With a valid extension namespace,
+ai-memory stores an explicit `source_event=<name>` when provided, or the
+unknown `event` string when `source_event` is omitted. The stored pair is
+nullable observation metadata; `kind` stays canonical. This is an
+extension seam, not a runtime plugin system: external processors must use
+the existing HTTP/MCP APIs and cannot bypass the sanitizer, hook
+backpressure, or single-writer SQLite actor.
 
 ## Storage architecture
 
@@ -127,9 +146,9 @@ markdown stays the source of truth.
 | `pages_fts` | FTS5 virtual table over `(title, body)`, auto-synced by triggers. |
 | `sessions`, `observations` | Hook capture, full audit log. |
 | `observations_fts` | FTS5 virtual table over raw observation `(title, body)`, used only as bounded fallback. |
-| `links` | Wikilink / markdown cross-references with `to_page_id` nullable for unresolved forward links. |
+| `links` | Wikilink / markdown cross-references. `to_page_id` (a global PageId) is nullable for unresolved forward links. `to_workspace` / `to_project` carry a cross-project scope (NULL = the source page's own project). |
 | `handoffs` | Typed cross-agent handoff records (open / accepted / expired). |
-| `page_embeddings` | Optional vector rows for latest pages, with `(provider, model, dim)` denormalised for refuse-on-mismatch checks and missing-embedding diagnostics. |
+| `page_embeddings` | Optional vector rows for latest pages, with `(provider, model, dim)` denormalised so hybrid search can ignore stale vectors after an embedding config change and report missing-embedding diagnostics. |
 | `audit_log` | Every mutation, addressable by `at DESC`. |
 
 **Memory tiers (M8 policy):**
@@ -143,7 +162,40 @@ markdown stays the source of truth.
 
 Pinned pages (`pinned: true` in frontmatter) are exempt from all
 decay paths. Pages under `_slots/` are pinned automatically and surfaced
-in briefing/explore snapshots as tiny editable memory slots.
+in briefing/explore snapshots as tiny editable memory slots. Slot pages
+may declare a write regime with `slot_kind: state` or
+`slot_kind: invariant`; omitted means `state` for backwards
+compatibility. Use `state` for mutable working context such as current
+focus and pending items. Use `invariant` for high-resistance project
+context, identity, rules, or user preferences; consolidation should not
+rewrite an existing invariant slot unless new observations directly
+contradict specific existing content.
+
+## Cross-project links
+
+Pages normally link within their own project (`[[decisions/0001.md]]`,
+`[label](../gotchas/x.md)`). A wikilink can also name another project so
+that dependencies between projects become explicit edges in the graph:
+
+* `[[project:path.md]]` — a sibling project in the same workspace.
+* `[[workspace/project:path.md]]` — a project in another workspace.
+
+The parser (`ai-memory-wiki::extract_links`) yields a `LinkTarget
+{ workspace, project, path }`; the store resolves it against the named
+project's latest page and records the scope in `links.to_workspace` /
+`links.to_project` (NULL = the source's own project, the common case).
+Resolution is deferred-safe: a link to a page that does not exist yet
+stays `to_page_id = NULL` and is repointed by
+`refresh_incoming_links_for_path` when that page later lands — across
+projects, not only within one.
+
+Because `to_page_id` is a global id and `ReaderPool::page_links` joins by
+id without a project filter, a resolved cross-project link surfaces as a
+backlink on its target for free; `RelatedPage` carries the source's
+`workspace` / `project` so the dependency is labelled and navigable. This
+is what turns the per-project wikis into one dependency graph (see also
+the `memory_lint` dangling-ref check, the briefing dependents counts, and
+the `/api/v1/graph` endpoint).
 
 ## Crate layout
 
@@ -154,56 +206,85 @@ crates/
 ├── ai-memory-wiki/        atomic markdown writes, file watcher, git.
 ├── ai-memory-mcp/         rmcp transport + tool router.
 ├── ai-memory-hooks/       payload schemas, sanitiser, /hook ingress.
-├── ai-memory-llm/         LlmProvider + Embedder traits + 3 providers + 2 embedders.
-├── ai-memory-consolidate/ Karpathy ingest / lint / sweep pipeline.
-└── ai-memory-cli/         `ai-memory` binary entry point + 17 subcommands.
+├── ai-memory-llm/         provider auth boundary + LlmProvider / Embedder traits.
+├── ai-memory-consolidate/ Karpathy ingest / lint / sweep / auto-improve pipeline.
+└── ai-memory-cli/         `ai-memory` binary entry point + thin HTTP subcommands.
 ```
 
 Each crate has a single responsibility and exposes a typed API. No
 circular deps. Inter-crate boundaries enforce the cross-cutting
 invariants below.
 
-## MCP tool surface (11 tools)
+## MCP tool surface (16 tools)
 
 | Tool | Hint | Purpose |
 |---|---|---|
-| `memory_query` | read-only | FTS5 + graph RRF + optional vector RRF search, with raw fallback. Bumps access counters for page hits. |
+| `memory_query` | read-only | FTS5 + graph RRF + optional vector RRF search, with raw fallback. Bumps access counters for page hits. Defaults to the current project; `scopes` searches named sibling projects; `global=true` searches every project at once (each hit annotated with its workspace + project). |
 | `memory_recent` | read-only | Most-recently-updated `is_latest=1` pages. |
+| `memory_read_page` | read-only | Fetch the FULL body of a single wiki page by `path` or by top FTS5 hit for a `query`; optional `workspace` + `project` targets a named sibling workspace/project. Use when an agent needs more than the 24-word snippets from `memory_query`. |
 | `memory_status` | read-only | Counts, paths, version. |
 | `memory_briefing` | read-only | Structured counts/activity/rules/slots/recent snapshot. |
 | `memory_explore` | read-only | LLM prose digest over the briefing snapshot, degrading to JSON without a provider. |
-| `memory_handoff_begin` | destructive | Open a handoff for the next agent. |
-| `memory_handoff_accept` | destructive | Fetch + ack the latest open handoff (auto-cwd-matched). |
+| `memory_handoff_begin` | destructive | Open a handoff for the next agent. Optional `workspace` + `project` targets a named sibling workspace/project. |
+| `memory_handoff_accept` | destructive | Fetch + ack the latest open handoff (auto-cwd-matched by default). Optional `workspace` + `project` targets a named sibling workspace/project. |
+| `memory_handoff_cancel` | destructive | Mark an exact open handoff id expired when it was created by mistake. |
 | `memory_consolidate` | destructive | LLM-driven page rewrite. `multi_page=true` for atomic fan-out. |
+| `memory_auto_improve` | write | Manually review a completed session and apply or stage validated wiki edits through the auto-improvement approval path. Defaults to the latest completed session in the resolved current project; the server also schedules review for new sessions; `[auto_improve] require_approval = true` leaves proposals pending for manual review. |
+| `memory_write_page` | destructive | Write durable wiki knowledge when the user explicitly asks to remember/annotate something permanent. |
+| `memory_delete_page` | destructive | Delete a single page by exact `path`. Fires the admission chain (op=delete); idempotent. |
 | `memory_forget_sweep` | destructive | M8 retention pass. `dry_run=true` for preview. |
 | `memory_lint` | destructive | Rule-based + LLM contradiction findings → `wiki/_lint/`. |
-| `memory_install_self_routing` | read-only | Return the canonical routing snippet for CLAUDE.md / AGENTS.md. |
+| `memory_install_self_routing` | read-only | Return the canonical slim routing snippet plus managed Agent Skill payloads and target hints for CLAUDE.md / AGENTS.md installs. |
 
-`memory_briefing`, `memory_explore` and `memory_install_self_routing`
+`memory_briefing`, `memory_explore`, `memory_write_page`,
+`memory_install_self_routing`, `memory_read_page`, `memory_delete_page`,
+`memory_handoff_cancel`, and `memory_auto_improve`
 post-date the original "narrow on purpose" cut (§10 of
 `design-decisions.md`): briefing/explore separate the structured vs.
-prose halves of "what's going on", and `memory_install_self_routing`
-exists for the meta case where the agent must re-write its own routing
-rules into a project's `CLAUDE.md` / `AGENTS.md`. The narrow-surface
-discipline still holds — every new tool has to earn its slot — but the
-v1 count is 11, not 10.
+prose halves of "what's going on", `memory_write_page` covers explicit
+durable annotations without abusing single-use handoffs,
+`memory_install_self_routing` exists for the meta case where the agent
+must re-write its own routing rules into a project's `CLAUDE.md` /
+`AGENTS.md` and install the companion managed Agent Skills into
+`.claude/skills` or `.agents/skills`, `memory_read_page` complements
+`memory_query` for the "I need the full page, not a snippet" case
+(e.g. opening a decision page end-to-end), `memory_auto_improve` exposes a
+safe default-on learning review through the same approval/write path as
+pending writes, and `memory_delete_page` is the exact-path destructive pair
+needed by admission-aware mirrors. `memory_handoff_cancel` is the safety valve
+for mistaken handoff creation. The narrow-surface discipline still holds —
+every new tool has to earn its slot — but the v1 count is 16, not 10.
+
+The managed Agent Skills are a narrow prompt-packaging exception to the
+otherwise wiki-centered architecture. They are static `SKILL.md` files that
+teach agents when to call ai-memory MCP tools; they are not durable wiki pages,
+not auto-improvement output, and not a runtime skill router inside ai-memory.
 
 MCP parameter aliases are intentionally sparse: `memory_query.query` accepts
 `q|search`, and limit fields accept `n` / `top_k` where shipped. Project and
 cwd parameters use their canonical names.
 
-## CLI subcommand surface (17 commands)
+## CLI subcommand surface
 
 ```
-init               watch              embed
-status             serve              forget-sweep
-search             reset              lint
-write-page         backup             commit
-                   restore            llm-test
-                   install-hooks
+init                 status               search
+read-page            write-page           delete-page
+serve                reset                backup
+restore              reindex              install-hooks
+hook                 install-mcp          commit
+checkpoints          restore-page         llm-test
+forget-sweep         lint                 auto-improve
+auto-improve-report  curator              pending-writes       embed
+generate-auth-token  setup-agent          bootstrap
+install-instructions install-skills        reorg
+rename-project       move-project         audit-contamination
+uninstall            auth                 user
 ```
 
 Run `ai-memory --help` for the full tree.
+
+`auto-improve-report` is read-only by default; `--stage` creates one pending
+telemetry report page for audit/approval without staging learning-memory edits.
 
 ## Cross-cutting invariants
 
@@ -228,7 +309,8 @@ that touch the relevant area.
    modes; no XML, no Instructor wrapping. (agentmemory #492 / #539,
    cognee #2840.)
 8. **`{provider, model, dim}` denormalised next to every embedding.**
-   Refuse-on-mismatch at startup. (agentmemory #469.)
+   Warn and ignore stale vectors on mismatch until re-embedding completes.
+   (agentmemory #469.)
 9. **Live-process check before destructive ops.** `ai-memory reset`,
    `backup`, `restore` all consult `sysinfo`. (basic-memory #765.)
 10. **Atomic file writes** (tmp + rename + fsync). Watcher ignores
@@ -239,7 +321,12 @@ that touch the relevant area.
     explicit. (cognee #2228.)
 13. **Zero-LLM default path.** LLM has opt-in via env. The
     system works without any provider configured.
-14. **Tracing subscribers explicitly filter their own module.**
+14. **Provider auth resolves before provider construction.** Native
+    provider clients consume typed `ProviderAuth` material; they never
+    read env vars directly. Token-backed providers receive explicit
+    auth-file paths / env-derived token material through that boundary,
+    then own provider-specific refresh and persistence.
+15. **Tracing subscribers explicitly filter their own module.**
     No feedback loops. (agentmemory #519.)
 
 ## Configuration (`config.toml`)
@@ -257,22 +344,64 @@ sigma = 0.6                        # ↑ to reward query-hits more
 mu = 0.04                          # ↑ if recent hits should count more
 cold_threshold = 0.20              # below this → soft-delete
 hard_delete_after_days = 180
+
+[auto_improve]                     # default-available learning reviewer
+require_approval = false           # true leaves proposals pending for review
+min_observations = 8
+min_session_duration_secs = 120
+min_confidence = 0.75
+max_input_tokens = 24000
+max_proposals_per_run = 5
+max_patchable_pages = 8
+max_patchable_body_chars = 8000
+max_edits_per_proposal = 5
+max_edit_content_chars = 4000
+max_changed_chars_per_proposal = 12000
+max_patch_edits_per_run = 8
+max_rejection_context = 50
+rejection_context_days = 180
+max_final_body_chars = 32000
+max_rule_page_tokens = 2000
+max_procedure_page_tokens = 2000
+include_raw_fallback = false
+proposal_actor = "auto_improve"
+pending_path = "_pending/auto-improve"
+
+[auto_improve.scheduler]           # background review; separate from approval
+enabled = true
+interval_secs = 3600
+max_sessions_per_tick = 1        # per project; scheduler ticks do not overlap
+min_session_age_secs = 600
 ```
 
 **LLM provider env** (opt-in):
 ```
-AI_MEMORY_LLM_PROVIDER     anthropic | openai | gemini | openai-compat
-AI_MEMORY_LLM_MODEL        e.g. claude-sonnet-4-6, gemini-2.5-flash
+AI_MEMORY_LLM_PROVIDER     anthropic | openai | openai-oauth | copilot | gemini | openai-compat
+AI_MEMORY_LLM_MODEL        e.g. claude-sonnet-4-6, gpt-5.5, gemini-2.5-flash
 ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / LLM_API_KEY
 AI_MEMORY_LLM_BASE_URL     for openai-compat (Ollama, vLLM)
+COPILOT_GITHUB_TOKEN       optional GitHub token for copilot
+GITHUB_COPILOT_API_TOKEN   optional pre-minted Copilot API token
+COPILOT_API_URL            optional Copilot API base URL override
 ```
+
+`openai-oauth` uses `auth login openai-oauth` and stores the ChatGPT/Codex
+refresh token in `<data_dir>/auth.json`; it is separate from MCP/server bearer
+auth and from OpenAI Platform API keys.
+
+`copilot` uses `auth login copilot` or `COPILOT_GITHUB_TOKEN`, exchanges the
+GitHub token through `/copilot_internal/v2/token`, and calls Copilot Chat with
+the `vscode-chat` integration headers. The raw GitHub token is not sent to the
+Copilot chat endpoint.
 
 **Embedder env** (opt-in):
 ```
-AI_MEMORY_EMBEDDING_PROVIDER   openai | voyage
-AI_MEMORY_EMBEDDING_MODEL      e.g. text-embedding-3-small
-AI_MEMORY_EMBEDDING_DIM        1536
-OPENAI_API_KEY / VOYAGE_API_KEY
+AI_MEMORY_EMBEDDING_PROVIDER   openai | voyage | google | gemini
+AI_MEMORY_EMBEDDING_MODEL      e.g. text-embedding-3-small, gemini-embedding-001
+AI_MEMORY_EMBEDDING_BASE_URL   optional OpenAI-compatible embeddings endpoint
+AI_MEMORY_EMBEDDING_DIM        1536 (OpenAI), 1024 (Voyage), 768 (Google)
+OPENAI_API_KEY / VOYAGE_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY
+LLM_API_KEY                    accepted for openai embeddings only with a custom base URL
 ```
 
 ## Future work
@@ -284,9 +413,12 @@ OPENAI_API_KEY / VOYAGE_API_KEY
   thousand pages; past that, the `sqlite-vec` extension is the next
   step. See [`docs/vector-backend-policy.md`](vector-backend-policy.md)
   for the criteria that should justify adding it.
-* **Scheduled consolidation queue.** Forget sweep and lint already run
-  on the server's maintenance schedule; a future queue can compile
-  session summaries outside hook latency.
+* **Scheduled consolidation queue.** Forget sweep, lint, and auto-improvement
+  already run on server-side schedules; a future queue can compile session
+  summaries outside hook latency.
+* **Richer curator actions.** The shipped curator stages only one report page;
+  future work can add individual merge/supersession/link-fix proposals while
+  keeping deletes and semantic rewrites review-gated.
 * **Multi-workspace UI / web dashboard.** Out of scope for v1; revisit
   once the headless server has been load-tested.
 * **Real LongMemEval-S harness.** The recall-eval framework exists
@@ -302,6 +434,8 @@ OPENAI_API_KEY / VOYAGE_API_KEY
 * [`docs/research-agentmemory.md`](research-agentmemory.md),
   [`research-basic-memory.md`](research-basic-memory.md),
   [`research-cognee.md`](research-cognee.md) - prior art studied.
+* [`docs/auto-improvement-loop.md`](auto-improvement-loop.md) -
+  Hermes Agent-inspired learning-loop research and safety boundaries.
 * [`docs/issues-*.md`](.) - concrete failure modes we've designed to
   avoid.
 * [`CLAUDE.md`](../CLAUDE.md) - per-session operating rules pinned

@@ -28,12 +28,19 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
         reader: store.reader.clone(),
         wiki,
         llm: None,
+        auto_improve_require_approval: false,
+        auto_improve_review_config: Default::default(),
         embedder: None,
+        provider_health: ai_memory_llm::ProviderHealth::default(),
         decay_params: DecayParams::default(),
         data_dir: tmp.path().to_path_buf(),
         db_path,
         bind: "127.0.0.1:0".to_string(),
+        home_dir: None,
         bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        token_pepper: None,
+        active_project: ai_memory_core::ActiveProject::new(),
+        on_project_moved: None,
     };
     (state, store)
 }
@@ -63,6 +70,9 @@ async fn seed_page(state: &AdminState, store: &Store, path: &str, body: &str) {
             tier: Tier::Semantic,
             pinned: false,
             title: Some("Test".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
         })
         .await
         .unwrap();
@@ -172,4 +182,79 @@ async fn backup_empty_store_still_succeeds() {
         .await
         .unwrap();
     assert!(!bytes.is_empty());
+}
+
+// Windows 11 + Git Bash support matters for regulated enterprise setups where
+// Git Bash is the approved shell available from the corporate repository.
+// Symlink creation can still be denied by Windows policy, so the Windows path
+// skips only when the OS reports the missing privilege.
+#[cfg(unix)]
+fn create_test_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    std::os::unix::fs::symlink(target, link).unwrap();
+    true
+}
+
+#[cfg(windows)]
+fn create_test_symlink_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            eprintln!(
+                "skipping symlink backup assertion: Windows denied symlink creation privilege"
+            );
+            false
+        }
+        Err(e) => panic!("failed to create test symlink {}: {e}", link.display()),
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn backup_does_not_dereference_wiki_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let (state, _store) = make_state(&tmp).await;
+
+    let wiki_dir = tmp.path().join("wiki");
+    std::fs::create_dir_all(&wiki_dir).unwrap();
+    let secret = tmp.path().join("outside-secret.md");
+    let secret_body = "outside secret must not enter backup";
+    std::fs::write(&secret, secret_body).unwrap();
+    if !create_test_symlink_file(&secret, &wiki_dir.join("leak.md")) {
+        return;
+    }
+
+    let router = admin_router(state);
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/backup")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let decoder = GzDecoder::new(bytes.as_ref());
+    let mut archive = Archive::new(decoder);
+    for entry in archive.entries().expect("tarball must be readable") {
+        let mut entry = entry.expect("entry must be readable");
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let mut body = Vec::new();
+        entry
+            .read_to_end(&mut body)
+            .expect("regular file entry must be readable");
+        assert!(
+            !body
+                .windows(secret_body.len())
+                .any(|window| window == secret_body.as_bytes()),
+            "backup must not include symlink target contents"
+        );
+    }
 }
