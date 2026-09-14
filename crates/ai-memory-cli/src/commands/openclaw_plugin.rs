@@ -10,11 +10,11 @@ use crate::cli::InstallHooksArgs;
 use crate::commands::apply_shared::{ApplyOutcome, apply_atomic};
 use crate::commands::render_shared::ts_string_literal;
 
-const PLUGIN_ID: &str = "ai-memory";
-const PACKAGE_NAME: &str = "@ai-memory/openclaw-plugin";
-const PACKAGE_JSON: &str = "package.json";
-const MANIFEST_JSON: &str = "openclaw.plugin.json";
-const ENTRYPOINT_TS: &str = "index.ts";
+pub(crate) const PLUGIN_ID: &str = "ai-memory";
+pub(crate) const PACKAGE_NAME: &str = "@ai-memory/openclaw-plugin";
+pub(crate) const PACKAGE_JSON: &str = "package.json";
+pub(crate) const MANIFEST_JSON: &str = "openclaw.plugin.json";
+pub(crate) const ENTRYPOINT_TS: &str = "index.ts";
 const OPENCLAW_BIN: &str = "openclaw";
 
 /// Write and install the generated OpenClaw plugin package.
@@ -24,7 +24,8 @@ pub(crate) fn apply(
     args: &InstallHooksArgs,
 ) -> Result<()> {
     let plugin_dir = resolve_plugin_dir(args)?;
-    let outcomes = write_package(&plugin_dir, server_url, auth_token)?;
+    let strategy = args.project_strategy.baked();
+    let outcomes = write_package(&plugin_dir, server_url, auth_token, strategy)?;
     for (path, outcome) in &outcomes {
         println!(
             "✓ {} {} ({})",
@@ -59,7 +60,7 @@ pub(crate) fn apply(
 }
 
 /// Print the generated package for manual installation.
-pub(crate) fn render(server_url: &str, auth_token: Option<&str>) {
+pub(crate) fn render(server_url: &str, auth_token: Option<&str>, project_strategy: Option<&str>) {
     println!("# OpenClaw native plugin package");
     println!("# Re-run with `--apply` to write the package and call:");
     println!("#   openclaw plugins install --link <package-dir> --force");
@@ -71,7 +72,7 @@ pub(crate) fn render(server_url: &str, auth_token: Option<&str>) {
     println!("## {MANIFEST_JSON}");
     println!("{}", manifest_json());
     println!("## {ENTRYPOINT_TS}");
-    println!("{}", build_plugin(server_url, auth_token));
+    println!("{}", build_plugin(server_url, auth_token, project_strategy));
 }
 
 fn outcome_detail(outcome: ApplyOutcome) -> &'static str {
@@ -86,6 +87,10 @@ fn resolve_plugin_dir(args: &InstallHooksArgs) -> Result<PathBuf> {
     if let Some(path) = &args.config_file {
         return Ok(path.clone());
     }
+    default_plugin_dir()
+}
+
+pub(crate) fn default_plugin_dir() -> Result<PathBuf> {
     Ok(dirs::data_local_dir()
         .context("could not locate the user data-local directory")?
         .join("ai-memory")
@@ -96,11 +101,15 @@ fn write_package(
     plugin_dir: &Path,
     server_url: &str,
     auth_token: Option<&str>,
+    project_strategy: Option<&str>,
 ) -> Result<Vec<(PathBuf, ApplyOutcome)>> {
     let files = [
         (PACKAGE_JSON, package_json()),
         (MANIFEST_JSON, manifest_json()),
-        (ENTRYPOINT_TS, build_plugin(server_url, auth_token)),
+        (
+            ENTRYPOINT_TS,
+            build_plugin(server_url, auth_token, project_strategy),
+        ),
     ];
     let mut outcomes = Vec::with_capacity(files.len());
     for (name, body) in files {
@@ -152,7 +161,7 @@ fn install_plugin(plugin_dir: &Path) -> Result<InstallStatus> {
     Ok(InstallStatus::Installed)
 }
 
-fn package_json() -> String {
+pub(crate) fn package_json() -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "name": PACKAGE_NAME,
         "version": env!("CARGO_PKG_VERSION"),
@@ -166,7 +175,7 @@ fn package_json() -> String {
         + "\n"
 }
 
-fn manifest_json() -> String {
+pub(crate) fn manifest_json() -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "id": PLUGIN_ID,
         "name": "ai-memory",
@@ -184,16 +193,93 @@ fn manifest_json() -> String {
         + "\n"
 }
 
-fn build_plugin(server_url: &str, auth_token: Option<&str>) -> String {
+/// Emit the OpenClaw plugin's `applyMarkerParams` TypeScript function.
+///
+/// `None` reproduces the historical marker-only function byte-for-byte (the
+/// OpenClaw variant always sets `cwd`, even with no marker). `Some(default)`
+/// prepends a `DEFAULT_PROJECT_STRATEGY` const and applies that install-time
+/// default when no marker pins a `project_strategy` (#128); a marker's own
+/// `project` / `project_strategy` still win (§3.3). Mirrors the opencode/omp
+/// `ts_apply_marker_params` in `install_hooks.rs`.
+fn apply_marker_params_ts(default_strategy: Option<&str>) -> String {
+    let Some(default) = default_strategy else {
+        return r#"function applyMarkerParams(url: URL, cwd: string | undefined): void {
+  if (!cwd) return;
+  url.searchParams.set("cwd", cwd);
+  const marker = findMarker(cwd);
+  if (!marker) return;
+  try {
+    const body = readFileSync(marker, "utf8");
+    const workspace = tomlKey(body, "workspace");
+    const project = tomlKey(body, "project");
+    const projectStrategy = tomlKey(body, "project_strategy");
+    const dropSubagent = tomlKey(body, "drop_subagent_captures");
+    if (workspace) url.searchParams.set("workspace", workspace);
+    if (project) url.searchParams.set("project", project);
+    if (projectStrategy) url.searchParams.set("project_strategy", projectStrategy);
+    if (dropSubagent) url.searchParams.set("drop_subagent", dropSubagent);
+    if (!project && (projectStrategy === "repo-root" || projectStrategy === "repo_root")) {
+      const repoProject = repoRootProject(cwd);
+      if (repoProject) url.searchParams.set("project", repoProject);
+    }
+  } catch (_e) {
+  }
+}"#
+        .to_string();
+    };
+    let body = r#"function applyMarkerParams(url: URL, cwd: string | undefined): void {
+  if (!cwd) return;
+  url.searchParams.set("cwd", cwd);
+  let workspace: string | undefined;
+  let project: string | undefined;
+  let projectStrategy: string | undefined;
+  let dropSubagent: string | undefined;
+  const marker = findMarker(cwd);
+  if (marker) {
+    try {
+      const body = readFileSync(marker, "utf8");
+      workspace = tomlKey(body, "workspace");
+      project = tomlKey(body, "project");
+      projectStrategy = tomlKey(body, "project_strategy");
+      dropSubagent = tomlKey(body, "drop_subagent_captures");
+    } catch (_e) {
+    }
+  }
+  if (!projectStrategy) projectStrategy = DEFAULT_PROJECT_STRATEGY;
+  if (!project && (projectStrategy === "repo-root" || projectStrategy === "repo_root")) {
+    const repoProject = repoRootProject(cwd);
+    if (repoProject) project = repoProject;
+  }
+  if (workspace) url.searchParams.set("workspace", workspace);
+  if (project) url.searchParams.set("project", project);
+  if (projectStrategy) url.searchParams.set("project_strategy", projectStrategy);
+  if (dropSubagent) url.searchParams.set("drop_subagent", dropSubagent);
+}"#;
+    format!(
+        "const DEFAULT_PROJECT_STRATEGY = {};\n{body}",
+        ts_string_literal(default)
+    )
+}
+
+fn build_plugin(
+    server_url: &str,
+    auth_token: Option<&str>,
+    project_strategy: Option<&str>,
+) -> String {
     let token_line = auth_token
         .map(|t| format!("const TOKEN: string | null = {};\n", ts_string_literal(t)))
         .unwrap_or_else(|| "const TOKEN: string | null = null;\n".to_string());
+    let apply_marker_params = apply_marker_params_ts(project_strategy);
     format!(
         r#"// Auto-generated by `ai-memory install-hooks --agent openclaw --apply`.
 // Edit by re-running the command, not by hand. install-hooks owns
 // this local OpenClaw plugin package.
 
 import {{ definePluginEntry }} from "openclaw/plugin-sdk/plugin-entry";
+import {{ execFileSync }} from "node:child_process";
+import {{ existsSync, readFileSync }} from "node:fs";
+import {{ basename, dirname, join, resolve }} from "node:path";
+import {{ homedir }} from "node:os";
 
 const SERVER = {server_literal}.replace(/\/+$/, "");
 const AGENT = "openclaw";
@@ -208,6 +294,51 @@ function timeoutSignal(ms: number): AbortSignal | undefined {{
 function authHeaders(): Record<string, string> {{
   return TOKEN ? {{ Authorization: `Bearer ${{TOKEN}}` }} : {{}};
 }}
+
+function findMarker(cwd: string | undefined): string | undefined {{
+  if (!cwd) return undefined;
+  let dir = resolve(cwd);
+  const home = homedir();
+  while (dir && dir !== dirname(dir)) {{
+    const marker = join(dir, ".ai-memory.toml");
+    if (existsSync(marker)) return marker;
+    if (home && dir === home) return undefined;
+    dir = dirname(dir);
+  }}
+  return undefined;
+}}
+
+function tomlKey(text: string, key: string): string | undefined {{
+  const re = new RegExp(`^\\s*${{key}}\\s*=\\s*"([^"]*)"`);
+  for (const line of text.split(/\r?\n/)) {{
+    const match = re.exec(line);
+    if (match) return match[1];
+  }}
+  return undefined;
+}}
+
+
+function repoRootProject(cwd: string | undefined): string | undefined {{
+  if (!cwd) return undefined;
+  try {{
+    const inside = execFileSync("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], {{
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }}).trim();
+    if (inside !== "true") return undefined;
+    const common = execFileSync("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], {{
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }}).trim();
+    if (!common) return undefined;
+    const root = dirname(common);
+    if (!root || root === dirname(root)) return undefined;
+    return basename(root);
+  }} catch (_e) {{
+    return undefined;
+  }}
+}}
+{apply_marker_params}
 
 function textFrom(value: unknown): string {{
   if (value === null || value === undefined) return "";
@@ -270,6 +401,7 @@ function postHook(eventName: string, body: Record<string, unknown>): void {{
   const url = new URL(`${{SERVER}}/hook`);
   url.searchParams.set("event", eventName);
   url.searchParams.set("agent", AGENT);
+  applyMarkerParams(url, typeof body.cwd === "string" ? body.cwd : undefined);
   try {{
     void fetch(url, {{
       method: "POST",
@@ -287,7 +419,7 @@ async function fetchHandoff(event: any, ctx: any): Promise<string | undefined> {
   if (!currentCwd) return undefined;
   const url = new URL(`${{SERVER}}/handoff`);
   url.searchParams.set("agent", AGENT);
-  url.searchParams.set("cwd", currentCwd);
+  applyMarkerParams(url, currentCwd);
   try {{
     const response = await fetch(url, {{
       headers: authHeaders(),
@@ -375,7 +507,7 @@ mod tests {
     fn package_has_manifest_and_hook_entrypoint() {
         let package = package_json();
         let manifest = manifest_json();
-        let plugin = build_plugin("http://127.0.0.1:49374", Some("tok"));
+        let plugin = build_plugin("http://127.0.0.1:49374", Some("tok"), None);
 
         assert!(package.contains(r#""extensions""#));
         assert!(package.contains(r#""./index.ts""#));
@@ -392,6 +524,23 @@ mod tests {
         assert!(plugin.contains("api.on(\"agent_end\""));
         assert!(plugin.contains("postHook(\"session-start\""));
         assert!(plugin.contains("postHook(\"user-prompt\""));
+        assert!(plugin.contains("function applyMarkerParams"));
+        assert!(plugin.contains("tomlKey(body, \"project_strategy\")"));
+        assert!(plugin.contains("tomlKey(body, \"drop_subagent_captures\")"));
+        assert!(plugin.contains("url.searchParams.set(\"drop_subagent\", dropSubagent)"));
+        assert!(plugin.contains("import { execFileSync } from \"node:child_process\";"));
+        assert!(plugin.contains("import { basename, dirname, join, resolve } from \"node:path\";"));
+        assert!(plugin.contains("function repoRootProject"));
+        assert!(plugin.contains("--git-common-dir"));
+        assert!(
+            plugin
+                .contains("projectStrategy === \"repo-root\" || projectStrategy === \"repo_root\"")
+        );
+        assert!(plugin.contains("url.searchParams.set(\"project\", repoProject)"));
+        assert!(plugin.contains(
+            "applyMarkerParams(url, typeof body.cwd === \"string\" ? body.cwd : undefined);"
+        ));
+        assert!(plugin.contains("applyMarkerParams(url, currentCwd);"));
         assert!(plugin.contains("fetchHandoff"));
         assert!(plugin.contains("prependContext: handoff"));
         assert!(plugin.contains("Bearer ${TOKEN}"));
@@ -399,9 +548,31 @@ mod tests {
     }
 
     #[test]
+    fn openclaw_plugin_bakes_repo_root_default() {
+        let plugin = build_plugin("http://127.0.0.1:49374", Some("tok"), Some("repo-root"));
+        assert!(
+            plugin.contains("const DEFAULT_PROJECT_STRATEGY = \"repo-root\";"),
+            "repo-root install default must bake the const: {plugin}"
+        );
+        assert!(
+            plugin.contains("if (!projectStrategy) projectStrategy = DEFAULT_PROJECT_STRATEGY;"),
+            "must apply the default when a marker pins no strategy: {plugin}"
+        );
+    }
+
+    #[test]
+    fn openclaw_plugin_default_omits_baked_strategy() {
+        let plugin = build_plugin("http://127.0.0.1:49374", Some("tok"), None);
+        assert!(
+            !plugin.contains("DEFAULT_PROJECT_STRATEGY"),
+            "basename default must bake no strategy: {plugin}"
+        );
+    }
+
+    #[test]
     fn package_writes_all_required_files() {
         let tmp = TempDir::new().unwrap();
-        let outcomes = write_package(tmp.path(), "http://127.0.0.1:49374", None).unwrap();
+        let outcomes = write_package(tmp.path(), "http://127.0.0.1:49374", None, None).unwrap();
 
         assert_eq!(outcomes.len(), 3);
         assert!(tmp.path().join(PACKAGE_JSON).is_file());

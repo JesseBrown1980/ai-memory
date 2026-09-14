@@ -22,12 +22,19 @@ async fn make_admin_state(tmp: &TempDir) -> (AdminState, Store) {
         reader: store.reader.clone(),
         wiki,
         llm: None,
+        auto_improve_require_approval: false,
+        auto_improve_review_config: Default::default(),
         embedder: None,
+        provider_health: ai_memory_llm::ProviderHealth::default(),
         decay_params: DecayParams::default(),
         data_dir: tmp.path().to_path_buf(),
         db_path,
         bind: "127.0.0.1:49374".to_string(),
+        home_dir: None,
         bootstrap_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        token_pepper: None,
+        active_project: ai_memory_core::ActiveProject::new(),
+        on_project_moved: None,
     };
     (state, store)
 }
@@ -53,6 +60,7 @@ async fn seed_page(store: &Store, title: &str, path: &str, body: &str) {
         frontmatter_json: serde_json::json!({}),
         pinned: false,
         links: Vec::new(),
+        author_id: None,
     };
     store.writer.upsert_page(page).await.unwrap();
 }
@@ -170,6 +178,34 @@ async fn search_with_empty_results_returns_empty_array() {
     assert_eq!(resp.status(), StatusCode::OK);
     let hits: Vec<serde_json::Value> = serde_json::from_slice(&body_bytes(resp).await).unwrap();
     assert!(hits.is_empty());
+}
+
+#[tokio::test]
+async fn search_rejects_partial_scope_instead_of_global_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let (state, _store) = make_admin_state(&tmp).await;
+    let app = admin_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/search?q=anything&workspace=default")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("workspace and project must be provided together"),
+        "unexpected error body: {body}"
+    );
 }
 
 #[tokio::test]

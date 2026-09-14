@@ -11,7 +11,7 @@
 //! community-standard `npx mcp-remote` stdio shim so the same HTTP
 //! endpoint still works.
 //!
-//! OMP/Pi uses a native `~/.omp/agent/mcp.json` file with the same
+//! OMP uses a native `~/.omp/agent/mcp.json` file with the same
 //! `mcpServers` root as several other clients.
 
 use std::path::PathBuf;
@@ -21,8 +21,9 @@ use serde_json::json;
 
 use crate::cli::{InstallMcpArgs, McpClient};
 use crate::commands::apply_shared::{ApplyOutcome, apply_atomic, mutate_json, mutate_toml};
+use crate::commands::path_util::home_dir;
 use crate::commands::render_shared::bearer_header_value;
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_MCP_URL};
 
 const GEMINI_MCP_TIMEOUT_MS: u64 = 5000;
 
@@ -31,6 +32,12 @@ enum JsonMcpLocation {
     RootMcpServers,
     RootMcp,
     NestedMcpServers,
+    /// Top-level `servers` key — what VS Code's MCP framework expects
+    /// in `.vscode/mcp.json` (workspace) or the user-level mcp.json.
+    /// Distinct from `RootMcpServers` despite the similar shape: VS
+    /// Code documents `servers`, not `mcpServers`, and writing the
+    /// wrong key produces a silent no-op rather than an error.
+    RootServers,
 }
 
 /// Run the `install-mcp` subcommand.
@@ -39,7 +46,9 @@ enum JsonMcpLocation {
 /// Returns an error if JSON serialisation fails (should never happen
 /// for our handcrafted values).
 pub fn run(config: &Config, args: InstallMcpArgs) -> Result<()> {
+    let server_url = effective_mcp_server_url(config, &args);
     let args = InstallMcpArgs {
+        server_url,
         auth_token: args.auth_token.or_else(|| config.auth.bearer_token.clone()),
         ..args
     };
@@ -55,20 +64,43 @@ pub fn run(config: &Config, args: InstallMcpArgs) -> Result<()> {
         McpClient::GeminiCli => render_gemini_cli(&args)?,
         McpClient::Openclaw => render_openclaw(&args)?,
         McpClient::Pi => render_pi(&args)?,
+        McpClient::Omp => render_omp(&args)?,
+        McpClient::AntigravityCli => render_antigravity_cli(&args)?,
+        McpClient::VsCodeCopilot => render_vscode_copilot(&args)?,
     };
     println!("{snippet}");
     Ok(())
 }
 
-/// Resolve the user-config file for this client. Honours
-/// `--config-file` when provided, else uses the canonical default
-/// per client.
-fn resolve_config_file(args: &InstallMcpArgs) -> Result<PathBuf> {
-    if let Some(p) = &args.config_file {
-        return Ok(p.clone());
+fn effective_mcp_server_url(config: &Config, args: &InstallMcpArgs) -> String {
+    if args.server_url != DEFAULT_MCP_URL {
+        return args.server_url.clone();
     }
-    let home = dirs::home_dir().context("could not locate $HOME for config-file auto-detect")?;
-    Ok(match args.client {
+    if config.server_url_configured() {
+        return mcp_server_url_from_base(&config.server_url);
+    }
+    args.server_url.clone()
+}
+
+fn mcp_server_url_from_base(server_url: &str) -> String {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/mcp") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/mcp")
+    }
+}
+
+/// Default MCP config-file path for a client (ignores any
+/// `--config-file` override). Shared by install and uninstall.
+///
+/// # Errors
+/// Returns an error for `Pi` (no MCP config), for Claude Desktop on
+/// unsupported OSes, or when `$HOME` can't be resolved.
+pub(crate) fn mcp_config_path(client: crate::cli::McpClient) -> Result<PathBuf> {
+    use crate::cli::McpClient;
+    let home = || home_dir().context("could not locate $HOME for config-file auto-detect");
+    Ok(match client {
         // Claude Code reads MCP-server registrations from `~/.claude.json`
         // (the same file `claude mcp add`/`claude mcp list` operate on).
         // `~/.claude/settings.json` is a separate file for hooks /
@@ -77,14 +109,18 @@ fn resolve_config_file(args: &InstallMcpArgs) -> Result<PathBuf> {
         // observing that `mcpServers` in settings.json is silently
         // ignored while the same entry under `~/.claude.json` shows up
         // in `claude mcp list`.)
-        McpClient::ClaudeCode => home.join(".claude.json"),
-        McpClient::Codex => home.join(".codex").join("config.toml"),
-        McpClient::OpenCode => home.join(".config").join("opencode").join("opencode.json"),
-        McpClient::Cursor => home.join(".cursor").join("mcp.json"),
+        McpClient::ClaudeCode => home()?.join(".claude.json"),
+        McpClient::Codex => home()?.join(".codex").join("config.toml"),
+        McpClient::OpenCode => home()?
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json"),
+        McpClient::Cursor => home()?.join(".cursor").join("mcp.json"),
         McpClient::ClaudeDesktop => {
             #[cfg(target_os = "macos")]
             {
-                home.join("Library")
+                home()?
+                    .join("Library")
                     .join("Application Support")
                     .join("Claude")
                     .join("claude_desktop_config.json")
@@ -92,7 +128,8 @@ fn resolve_config_file(args: &InstallMcpArgs) -> Result<PathBuf> {
             #[cfg(target_os = "windows")]
             {
                 // %APPDATA% is roughly ~/AppData/Roaming.
-                home.join("AppData")
+                home()?
+                    .join("AppData")
                     .join("Roaming")
                     .join("Claude")
                     .join("claude_desktop_config.json")
@@ -105,15 +142,44 @@ fn resolve_config_file(args: &InstallMcpArgs) -> Result<PathBuf> {
                 );
             }
         }
-        McpClient::GeminiCli => home.join(".gemini").join("settings.json"),
-        McpClient::Openclaw => home.join(".openclaw").join("config.json"),
-        McpClient::Pi => home.join(".omp").join("agent").join("mcp.json"),
+        McpClient::GeminiCli => home()?.join(".gemini").join("settings.json"),
+        McpClient::Openclaw => home()?.join(".openclaw").join("config.json"),
+        McpClient::Pi => bail!(
+            "Pi has no native mcp.json; use `ai-memory install-hooks --agent pi --apply` to install the generated MCP bridge extension."
+        ),
+        McpClient::Omp => home()?.join(".omp").join("agent").join("mcp.json"),
+        McpClient::AntigravityCli => home()?
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("mcp_config.json"),
+        // VS Code MCP is workspace-scoped by default: `.vscode/mcp.json`
+        // at the current workspace root. The user-profile alternative
+        // lives under VS Code's profile-specific data dir; use VS
+        // Code's `MCP: Open User Configuration` command to open it,
+        // then pass that concrete path via `--config-file`.
+        McpClient::VsCodeCopilot => std::env::current_dir()
+            .context("could not resolve current dir for .vscode/mcp.json default")?
+            .join(".vscode")
+            .join("mcp.json"),
     })
+}
+
+/// Resolve the user-config file for this client. Honours
+/// `--config-file` when provided, else uses the canonical default
+/// per client.
+fn resolve_config_file(args: &InstallMcpArgs) -> Result<PathBuf> {
+    if let Some(p) = &args.config_file {
+        return Ok(p.clone());
+    }
+    mcp_config_path(args.client)
 }
 
 /// Mutate the resolved client config file in place. Idempotent —
 /// re-runs that produce the same content are reported as no-op.
 fn apply_to_config_file(args: &InstallMcpArgs) -> Result<()> {
+    if matches!(args.client, McpClient::Pi) {
+        bail!(pi_mcp_apply_guidance(args));
+    }
     let path = resolve_config_file(args)?;
     let outcome = match args.client {
         McpClient::Codex => apply_atomic(&path, |existing| {
@@ -142,10 +208,12 @@ fn json_mcp_location(client: McpClient) -> Option<JsonMcpLocation> {
         | McpClient::ClaudeDesktop
         | McpClient::Cursor
         | McpClient::GeminiCli
-        | McpClient::Pi => Some(JsonMcpLocation::RootMcpServers),
+        | McpClient::Omp
+        | McpClient::AntigravityCli => Some(JsonMcpLocation::RootMcpServers),
         McpClient::OpenCode => Some(JsonMcpLocation::RootMcp),
         McpClient::Openclaw => Some(JsonMcpLocation::NestedMcpServers),
-        McpClient::Codex => None,
+        McpClient::VsCodeCopilot => Some(JsonMcpLocation::RootServers),
+        McpClient::Codex | McpClient::Pi => None,
     }
 }
 
@@ -193,6 +261,14 @@ fn upsert_json_mcp_entry(
                 .context("`mcp.servers` is present but not an object")?;
             servers.insert(args.name.clone(), entry);
         }
+        JsonMcpLocation::RootServers => {
+            let servers = root
+                .entry("servers")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .context("`servers` is present but not an object")?;
+            servers.insert(args.name.clone(), entry);
+        }
     }
     Ok(())
 }
@@ -209,6 +285,9 @@ fn render_json_mcp_fragment(args: &InstallMcpArgs) -> Result<String> {
             }),
             JsonMcpLocation::NestedMcpServers => json!({
                 "mcp": { "servers": { args.name.as_str(): entry } }
+            }),
+            JsonMcpLocation::RootServers => json!({
+                "servers": { args.name.as_str(): entry }
             }),
         };
     Ok(serde_json::to_string_pretty(&fragment)?)
@@ -253,10 +332,29 @@ fn build_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
                 entry.insert("headers".into(), json!({"Authorization": b}));
             }
         }
-        McpClient::Pi => {
+        McpClient::Omp => {
             entry.insert("type".into(), json!("http"));
             entry.insert("url".into(), json!(args.server_url));
             entry.insert("enabled".into(), json!(true));
+            if let Some(b) = &bearer {
+                entry.insert("headers".into(), json!({"Authorization": b}));
+            }
+        }
+        McpClient::AntigravityCli => {
+            entry.insert("serverUrl".into(), json!(args.server_url));
+            entry.insert("timeout".into(), json!(GEMINI_MCP_TIMEOUT_MS));
+            if let Some(b) = &bearer {
+                entry.insert("headers".into(), json!({"Authorization": b}));
+            }
+        }
+        McpClient::VsCodeCopilot => {
+            // VS Code MCP framework schema: `type: "http"` + `url`,
+            // headers map for auth. Verified against
+            // https://code.visualstudio.com/docs/agents/reference/mcp-configuration.
+            // The `mcpServers` key (used by Claude Code/Cursor/Gemini)
+            // is silently ignored here — VS Code reads `servers`.
+            entry.insert("type".into(), json!("http"));
+            entry.insert("url".into(), json!(args.server_url));
             if let Some(b) = &bearer {
                 entry.insert("headers".into(), json!({"Authorization": b}));
             }
@@ -517,12 +615,83 @@ fn render_openclaw(args: &InstallMcpArgs) -> Result<String> {
 }
 
 fn render_pi(args: &InstallMcpArgs) -> Result<String> {
+    Ok(pi_mcp_render_guidance(args))
+}
+
+fn pi_mcp_render_guidance(args: &InstallMcpArgs) -> String {
+    format!(
+        "# Pi has no native mcp.json. Do not write ~/.pi/agent/mcp.json.\n\
+         # Install ai-memory's generated Pi extension instead; it includes\n\
+         # lifecycle capture and an HTTP MCP bridge that registers tools in Pi.\n\
+         ai-memory install-hooks --agent pi --apply --server-url {}{}\n\
+         # Restart Pi after installing ~/.pi/agent/extensions/ai-memory.ts.\n",
+        hook_server_url_from_mcp_url(&args.server_url),
+        if args.auth_token.is_some() {
+            " --auth-token <token>"
+        } else {
+            ""
+        }
+    )
+}
+
+fn pi_mcp_apply_guidance(args: &InstallMcpArgs) -> String {
+    format!(
+        "Pi has no native mcp.json; refusing to write MCP config. Install the generated bridge instead: ai-memory install-hooks --agent pi --apply --server-url {}{}",
+        hook_server_url_from_mcp_url(&args.server_url),
+        if args.auth_token.is_some() {
+            " --auth-token <token>"
+        } else {
+            ""
+        }
+    )
+}
+
+fn hook_server_url_from_mcp_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    trimmed.strip_suffix("/mcp").unwrap_or(trimmed).to_string()
+}
+
+fn render_omp(args: &InstallMcpArgs) -> Result<String> {
     Ok(format!(
         "# Oh My Pi / OMP — merge into ~/.omp/agent/mcp.json:\n\
          #\n\
          # The current Oh My Pi package exposes the `omp` binary and native\n\
-         # `.omp` config directories; `pi` is accepted here as the compatible\n\
-         # client name. Restart `omp` after changing MCP config.\n\
+         # `.omp` config directories. Restart `omp` after changing MCP config.\n\
+         {snippet}\n",
+        snippet = render_json_mcp_fragment(args)?,
+    ))
+}
+
+fn render_antigravity_cli(args: &InstallMcpArgs) -> Result<String> {
+    Ok(format!(
+        "# Antigravity CLI (`agy`) — merge into ~/.gemini/antigravity-cli/mcp_config.json:\n\
+         #\n\
+         # Antigravity CLI uses `serverUrl` (not `url` or `httpUrl`) for\n\
+         # streamable-HTTP endpoints. The `timeout` is in milliseconds.\n\
+         {snippet}\n",
+        snippet = render_json_mcp_fragment(args)?,
+    ))
+}
+
+fn render_vscode_copilot(args: &InstallMcpArgs) -> Result<String> {
+    Ok(format!(
+        "# VS Code GitHub Copilot (agent mode) — write to one of:\n\
+         #   - .vscode/mcp.json   (workspace, recommended — matches\n\
+         #                         ai-memory's per-cwd auto-scoping)\n\
+         #   - the user-profile mcp.json opened by VS Code's\n\
+         #     `MCP: Open User Configuration` command\n\
+         #\n\
+         # VS Code's MCP framework uses `servers` (NOT `mcpServers`) as the\n\
+         # top-level key, `type: \"http\"` for streamable-HTTP endpoints, and\n\
+         # an inline `headers` map for Authorization. Copilot's agent mode\n\
+         # reads this config along with any other MCP-capable VS Code\n\
+         # extension. Toggle the server from the MCP view in the\n\
+         # Extensions sidebar after editing.\n\
+         #\n\
+         # NOTE: VS Code Copilot does not yet expose lifecycle hooks\n\
+         # (PreToolUse / PostToolUse / SessionStart), so ai-memory's\n\
+         # automatic capture is NOT active here — call `memory_query`,\n\
+         # `memory_write_page`, etc. from chat when you need them.\n\
          {snippet}\n",
         snippet = render_json_mcp_fragment(args)?,
     ))
@@ -565,6 +734,9 @@ mod tests {
             McpClient::GeminiCli => render_gemini_cli(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
+            McpClient::Omp => render_omp(&args).unwrap(),
+            McpClient::AntigravityCli => render_antigravity_cli(&args).unwrap(),
+            McpClient::VsCodeCopilot => render_vscode_copilot(&args).unwrap(),
         }
     }
 
@@ -580,7 +752,9 @@ mod tests {
             McpClient::ClaudeDesktop,
             McpClient::GeminiCli,
             McpClient::Openclaw,
-            McpClient::Pi,
+            McpClient::Omp,
+            McpClient::AntigravityCli,
+            McpClient::VsCodeCopilot,
         ] {
             let out = render_with_token(client);
             // Every client embeds the token as `Authorization:
@@ -610,7 +784,9 @@ mod tests {
             McpClient::ClaudeDesktop,
             McpClient::GeminiCli,
             McpClient::Openclaw,
-            McpClient::Pi,
+            McpClient::Omp,
+            McpClient::AntigravityCli,
+            McpClient::VsCodeCopilot,
         ] {
             let out = render_for_test(client);
             assert!(
@@ -631,7 +807,53 @@ mod tests {
             McpClient::GeminiCli => render_gemini_cli(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
+            McpClient::Omp => render_omp(&args).unwrap(),
+            McpClient::AntigravityCli => render_antigravity_cli(&args).unwrap(),
+            McpClient::VsCodeCopilot => render_vscode_copilot(&args).unwrap(),
         }
+    }
+
+    #[test]
+    fn mcp_server_url_defaults_to_configured_server_url() {
+        let config = Config {
+            server_url: "http://192.168.0.90:49374/".into(),
+            ..Config::default()
+        };
+        let args = args_for(McpClient::OpenCode);
+
+        assert_eq!(
+            effective_mcp_server_url(&config, &args),
+            "http://192.168.0.90:49374/mcp"
+        );
+    }
+
+    #[test]
+    fn mcp_server_url_does_not_duplicate_mcp_suffix() {
+        let config = Config {
+            server_url: "http://192.168.0.90:49374/mcp".into(),
+            ..Config::default()
+        };
+        let args = args_for(McpClient::OpenCode);
+
+        assert_eq!(
+            effective_mcp_server_url(&config, &args),
+            "http://192.168.0.90:49374/mcp"
+        );
+    }
+
+    #[test]
+    fn mcp_server_url_explicit_flag_wins_over_config() {
+        let config = Config {
+            server_url: "http://homelab:49374".into(),
+            ..Config::default()
+        };
+        let mut args = args_for(McpClient::OpenCode);
+        args.server_url = "http://explicit:49374/mcp".into();
+
+        assert_eq!(
+            effective_mcp_server_url(&config, &args),
+            "http://explicit:49374/mcp"
+        );
     }
 
     /// Specific shape checks — each client has a distinguishing key
@@ -645,7 +867,54 @@ mod tests {
         assert!(render_for_test(McpClient::ClaudeDesktop).contains("mcp-remote"));
         assert!(render_for_test(McpClient::Openclaw).contains("\"streamable-http\""));
         assert!(render_for_test(McpClient::Codex).contains("[mcp_servers.ai-memory]"));
-        assert!(render_for_test(McpClient::Pi).contains("~/.omp/agent/mcp.json"));
+        assert!(render_for_test(McpClient::Omp).contains("~/.omp/agent/mcp.json"));
+        let pi = render_pi(&args_for(McpClient::Pi)).unwrap();
+        assert!(pi.contains("Pi has no native mcp.json"));
+        assert!(pi.contains("install-hooks --agent pi --apply"));
+        assert!(pi.contains("~/.pi/agent/extensions/ai-memory.ts"));
+        assert!(!pi.contains("~/.omp"));
+        assert!(render_for_test(McpClient::AntigravityCli).contains("\"serverUrl\""));
+        // VS Code Copilot must use the `servers` top-level key — the
+        // `mcpServers` form is silently ignored by VS Code's MCP
+        // framework. Regression guard against a future copy-paste
+        // from the Cursor / Claude Code renderer.
+        let vsc = render_for_test(McpClient::VsCodeCopilot);
+        assert!(vsc.contains("\"servers\""));
+        assert!(!vsc.contains("\"mcpServers\""));
+        assert!(vsc.contains("\"type\": \"http\""));
+    }
+
+    #[test]
+    fn pi_apply_fails_closed_without_writing_even_with_config_override() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("mcp.json");
+        let mut args = args_for(McpClient::Pi);
+        args.apply = true;
+        args.config_file = Some(path.clone());
+
+        let err = apply_to_config_file(&args).unwrap_err().to_string();
+
+        assert!(
+            err.contains("has no native mcp.json"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("install-hooks --agent pi --apply"),
+            "unexpected error: {err}"
+        );
+        assert!(!path.exists(), "Pi install must not write ignored config");
+    }
+
+    #[test]
+    fn pi_guidance_derives_hook_url_from_mcp_url() {
+        let mut args = args_for(McpClient::Pi);
+        args.server_url = "http://host:49374/base/mcp".into();
+        args.auth_token = Some("tok".into());
+
+        let guidance = render_pi(&args).unwrap();
+
+        assert!(guidance.contains("--server-url http://host:49374/base --auth-token <token>"));
+        assert!(!guidance.contains("--server-url http://host:49374/base/mcp"));
     }
 
     /// The Codex apply path must emit block-form `[mcp_servers.<name>]`

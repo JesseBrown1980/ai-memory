@@ -14,16 +14,16 @@ use crate::config::Config;
 /// lacks the required keys, or the HTTP call fails.
 pub async fn run(config: &Config, args: LlmTestArgs) -> Result<()> {
     let provider = ProviderChoice::from(args.provider);
-    let api_key = args
+    let api_key_override = args
         .api_key
         .filter(|s| !s.is_empty())
-        .map(secrecy::SecretString::from)
-        .or_else(|| config.provider_api_key(provider));
+        .map(secrecy::SecretString::from);
     let provider_config = ProviderConfig {
         provider,
         model: args.model,
-        api_key,
+        auth: config.provider_auth(provider, api_key_override),
         base_url: args.base_url.or_else(|| config.llm_test_base_url()),
+        compat_strict: config.llm_compat_strict,
     };
     let client = build_provider(provider_config).context("building LLM provider")?;
     info!(
@@ -51,9 +51,26 @@ impl From<LlmProviderChoice> for ProviderChoice {
     fn from(value: LlmProviderChoice) -> Self {
         match value {
             LlmProviderChoice::Anthropic => Self::Anthropic,
+            LlmProviderChoice::AnthropicOauth => Self::AnthropicOAuth,
             LlmProviderChoice::Openai => Self::OpenAi,
             LlmProviderChoice::Gemini => Self::Gemini,
             LlmProviderChoice::OpenaiCompat => Self::OpenAiCompat,
+            LlmProviderChoice::OpenaiOauth => Self::OpenAiOAuth,
+            LlmProviderChoice::Copilot => Self::Copilot,
+            LlmProviderChoice::Opencode => Self::OpenCode,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_oauth_choice_maps_to_runtime_provider() {
+        assert_eq!(
+            ProviderChoice::from(LlmProviderChoice::AnthropicOauth),
+            ProviderChoice::AnthropicOAuth
+        );
     }
 }

@@ -1,8 +1,8 @@
 # ai-memory hook helper — find marker file + parse minimal TOML.
 # Sourced by per-agent lifecycle hook scripts. POSIX shell only —
-# no bash-isms, no external deps (no jq, no toml crate). Keep changes
+# no bash-isms, no non-standard deps (no jq, no toml crate). Keep changes
 # byte-trivial because every supported agent (claude-code, codex,
-# cursor, gemini-cli, opencode, omp) sources this same file.
+# cursor, gemini-cli, antigravity-cli, opencode, omp) sources this same file.
 
 # Walk up from "$1" toward $HOME (or /) looking for `.ai-memory.toml`.
 # Prints the absolute path of the first marker found, or nothing.
@@ -36,16 +36,24 @@ ai_memory_parse_toml_key() {
         "$file" | head -n 1
 }
 
-# Extract the first `cwd` from a JSON payload on stdin or in $1. Returns
-# the value or nothing. This is intentionally a tiny shell fallback, not
-# a JSON parser; taking the first match preserves the top-level cwd when
-# tool payloads contain nested `cwd` fields later in the object.
+# Extract the first cwd-like path from a JSON payload on stdin or in $1.
+# Returns the value or nothing. This is intentionally a tiny shell fallback,
+# not a JSON parser; taking the first match preserves the top-level cwd when
+# tool payloads contain nested `cwd` fields later in the object. Antigravity
+# CLI sends `workspacePaths: ["/repo", ...]` instead of `cwd`.
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
     rest=${payload#*\"cwd\"}
+    if [ "$rest" != "$payload" ]; then
+        printf '%s' "$rest" \
+            | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
+            | head -n 1
+        return 0
+    fi
+    rest=${payload#*\"workspacePaths\"}
     [ "$rest" = "$payload" ] && return 0
     printf '%s' "$rest" \
-        | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
+        | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
         | head -n 1
 }
 
@@ -57,20 +65,76 @@ ai_memory_url_encode() {
         | sed 's/%/%25/g; s/+/%2B/g; s/&/%26/g; s/=/%3D/g; s/?/%3F/g; s/#/%23/g; s/ /%20/g'
 }
 
-# Build a query-string suffix from the marker file walked up from "$1".
-# Returns the suffix (with the leading `&`) or nothing. `cwd` is included
-# whenever a marker exists so `GET /handoff` can resolve workspace-only
-# markers by combining `workspace` with basename(cwd).
+# Resolve the basename of the MAIN git repository root for "$1" (a cwd),
+# following the worktree commondir pointer so every linked worktree of a
+# repo collapses to one stable name. Mirrors the server's
+# `discover_main_repo_root` (libgit2) but runs host-side, where the
+# checkout is always visible — the server cannot do this when it runs in a
+# container that has no access to the host filesystem (its own discovery
+# fails and falls back to basename(cwd), so out-of-tree worktrees each
+# became their own project). Prints the name, or nothing when cwd is not
+# inside a git work tree (caller keeps its basename(cwd) fallback).
+ai_memory_repo_root_project() {
+    cwd="$1"
+    [ -z "$cwd" ] && return 0
+    command -v git >/dev/null 2>&1 || return 0
+    # Only touch git when cwd is genuinely inside a working tree. Outside any
+    # repo, or inside a bare repo, `--is-inside-work-tree` is not "true" and
+    # we stay silent rather than guess.
+    [ "$(git -C "$cwd" rev-parse --is-inside-work-tree 2>/dev/null)" = "true" ] || return 0
+    # `--git-common-dir` is the shared `.git` dir: for a worktree it points
+    # at the MAIN repo's `.git`, so its parent is always the main repo root.
+    common=$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+    [ -n "$common" ] || return 0
+    root=$(dirname "$common")
+    case "$root" in
+        "" | /) return 0 ;;
+    esac
+    basename "$root"
+}
+
+# Build a query-string suffix from "$1" plus any marker file walked up from
+# it. Returns the suffix with the leading `&`, or nothing when cwd is absent.
+# `cwd` is always included so `GET /handoff` resolves the same basename project
+# as the prior hook events even when no marker file exists.
 ai_memory_marker_qs() {
     cwd="$1"
     [ -z "$cwd" ] && return 0
-    marker=$(ai_memory_find_marker "$cwd")
-    [ -z "$marker" ] && return 0
-    ws=$(ai_memory_parse_toml_key "$marker" workspace)
-    pr=$(ai_memory_parse_toml_key "$marker" project)
     qs="&cwd=$(ai_memory_url_encode "$cwd")"
+    ws=""
+    pr=""
+    st=""
+    ds=""
+    marker=$(ai_memory_find_marker "$cwd")
+    if [ -n "$marker" ]; then
+        ws=$(ai_memory_parse_toml_key "$marker" workspace)
+        pr=$(ai_memory_parse_toml_key "$marker" project)
+        st=$(ai_memory_parse_toml_key "$marker" project_strategy)
+        ds=$(ai_memory_parse_toml_key "$marker" drop_subagent_captures)
+    fi
+    # Install-time default baked into the hook command by
+    # `install-hooks --project-strategy` fills the strategy only when no marker
+    # pinned one. A marker's explicit project / project_strategy still win.
+    if [ -z "$st" ] && [ -n "${AI_MEMORY_PROJECT_STRATEGY:-}" ]; then
+        st="$AI_MEMORY_PROJECT_STRATEGY"
+    fi
+    # The repo-root strategy must be resolved here, on the host: a containerized
+    # server cannot see this checkout, so its own libgit2 discovery fails and
+    # falls back to basename(cwd). When repo-root is selected and no explicit
+    # project is pinned, derive the main repo name now and send it as an explicit
+    # `project` override. `project_strategy` is still forwarded so native servers
+    # keep their existing resolution path.
+    if [ -z "$pr" ]; then
+        case "$st" in
+            repo-root | repo_root) pr=$(ai_memory_repo_root_project "$cwd") ;;
+        esac
+    fi
     [ -n "$ws" ] && qs="${qs}&workspace=$(ai_memory_url_encode "$ws")"
     [ -n "$pr" ] && qs="${qs}&project=$(ai_memory_url_encode "$pr")"
+    [ -n "$st" ] && qs="${qs}&project_strategy=$(ai_memory_url_encode "$st")"
+    # Per-project drop_subagent_captures opt-in: forward to the server, which
+    # interprets truthiness (1/true/...) and scopes the drop to this project.
+    [ -n "$ds" ] && qs="${qs}&drop_subagent=$(ai_memory_url_encode "$ds")"
     printf '%s' "$qs"
 }
 
@@ -105,4 +169,23 @@ ai_memory_get_handoff() {
     else
         curl -s --max-time 1.0 "$1"
     fi
+}
+
+# Encode stdin as a JSON string (with surrounding quotes). Used by hooks
+# whose stdout contract is JSON rather than raw context text: Antigravity's
+# PreInvocation hook and Claude Code's session-start hook (which wraps the
+# handoff in hookSpecificOutput.additionalContext).
+ai_memory_json_string() {
+    awk '
+        BEGIN { printf "\"" }
+        {
+            gsub(/\\/, "\\\\")
+            gsub(/"/, "\\\"")
+            gsub(/\t/, "\\t")
+            gsub(/\r/, "\\r")
+            printf "%s%s", sep, $0
+            sep = "\\n"
+        }
+        END { printf "\"" }
+    '
 }

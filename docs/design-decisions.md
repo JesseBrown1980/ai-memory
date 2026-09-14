@@ -8,8 +8,8 @@
 
 A self-contained Rust binary that:
 
-1. Runs as an **MCP server** (stdio + HTTP/SSE) for coding-agent CLIs (Claude Code, OpenAI Codex, Cursor, Gemini CLI, OpenClaw, OpenCode, OMP, and MCP-capable clients).
-2. Captures the agent's session **automatically** - no `write_note` ceremony - via hook scripts or generated extensions that the agent CLIs invoke (Claude Code / Codex / Cursor / Gemini CLI lifecycle hooks, OpenClaw / OpenCode / OMP TypeScript integrations). Optional transcript-tail fallback for agents without hook APIs.
+1. Runs as an **MCP server** (stdio + HTTP/SSE) for coding-agent CLIs (Claude Code, OpenAI Codex, Cursor, Gemini CLI, Antigravity CLI, OpenClaw, OpenCode, OMP, and MCP-capable clients).
+2. Captures the agent's session **automatically** - no `write_note` ceremony - via hook scripts or generated extensions that the agent CLIs invoke (Claude Code / Codex / Cursor / Gemini CLI / Antigravity CLI lifecycle hooks, OpenClaw / OpenCode / OMP TypeScript integrations). Optional transcript-tail fallback for agents without hook APIs.
 3. Maintains a **Karpathy-style wiki**: incrementally-compiled markdown pages with cross-links, supersession, an `index.md` and a `log.md`.
 4. Serves retrieval via the MCP `tools/list` to coding agents: a handful of *narrow* tools, not 50.
 5. Ships a **Docker image** (`docker run -v ai-memory-data:/data -p 49374:49374 ai-memory`) so it can move between desktop and homelab.
@@ -55,6 +55,14 @@ Three options surveyed:
 - DB stores `(path, mtime, size, sha256, indexed_at, provider, model, dim)` per page. On startup, fast scan vs. cached SHAs; only changed files re-parsed.
 - Embeddings keyed by `sha256(content) + provider + model + dim`. Re-embed only when content changes.
 
+**Consistency contract:** markdown is primary and SQLite is derived. There is no
+real cross-resource transaction between the filesystem and SQLite. Wiki writes
+must go through `Wiki::write_page`, `Wiki::apply_batch`, or the existing
+destructive helpers so sanitization, admission, attribution, rollback, and
+store updates stay together. Runtime store failures roll installed files back
+best-effort; crash windows are resolved by the existing markdown reindex path.
+Handlers must not write wiki files directly.
+
 ## 4. Database choice - single SQLite file
 
 **Decision: one SQLite file with FTS5, packed-vector embeddings, and SQL tables for graph edges.**
@@ -80,13 +88,13 @@ Why not LanceDB/Qdrant/Kuzu/CozoDB/SurrealDB?
 
 **Embeddings:**
 - Default: **local model via `ort` (ONNX Runtime) crate or `fastembed-rs`** running `bge-small-en-v1.5` (384 dim) or `bge-small-en-v1.5-q` quantized. Same model basic-memory uses.
-- Persist `{provider, model, dim}` next to every vector. Refuse to load on mismatch with clear remediation (agentmemory #469 lesson).
+- Persist `{provider, model, dim}` next to every vector. On mismatch, warn and ignore stale vectors until `ai-memory embed --force` or scheduled backfill re-embeds them (agentmemory #469 lesson, without blocking startup).
 - Cache path: `<data_dir>/models/`, never `/tmp` (basic-memory #741).
 - Trait-based: `trait Embedder { ... }` with implementations `LocalOrtEmbedder`, `OpenAIEmbedder`, `VoyageEmbedder`. User configures one.
 
 **LLM for consolidation passes:**
 - **Off by default**, behaves like agentmemory after #138's fix. Without a provider, the system still works: synthetic compression (rule-based), no LLM-generated summaries, no `memory_consolidate` page-rewrite.
-- With a provider, scheduled consolidation runs (1× per session-end + optional 6h timer).
+- With a provider, LLM consolidation runs on PreCompact, on demand via `memory_consolidate`, and at session end only when `AI_MEMORY_CONSOLIDATE_ON_SESSION_END=true` (off by default — session end always writes a rule-based summary page + handoff regardless). Optional 6h maintenance timer.
 - Provider trait `LlmProvider { complete(...); complete_structured(...) }`. Implementations: `AnthropicProvider`, `OpenAIProvider`, `GeminiProvider`, `OpenAICompatProvider` (the latter covers Ollama / vLLM / LM Studio and supersedes the earlier `OllamaProvider`).
 - **Native HTTP per provider** - no LiteLLM-equivalent. The cognee tracker (#2412/#2430/#2537/#2608/#2749/#2782/#2840/#2842) showed silent-kwarg-drop in a generic gateway is the #1 source of provider bugs. Each provider's typed JSON, errors on unknown fields. Hand-coded but correct.
 - **Structured output via JSON schema, not XML, not Instructor-style wrapping.** Use each provider's native JSON-mode where available; for Anthropic, request a tool-use response with a typed schema. Validate with `serde_json` + `schemars`-derived schemas.
@@ -95,7 +103,7 @@ Why not LanceDB/Qdrant/Kuzu/CozoDB/SurrealDB?
 
 Three capture surfaces, in priority order:
 
-1. **Lifecycle hooks/extensions** (Claude Code, Codex, OpenCode, OMP). These are fast, reliable, structured. We ship hook scripts or generated TypeScript integrations the user installs once. Lessons from agentmemory:
+1. **Lifecycle hooks/extensions** (Claude Code, Codex, Cursor, Gemini CLI, Antigravity CLI, OpenClaw, OpenCode, OMP). These are fast, reliable, structured. We ship hook scripts or generated TypeScript integrations the user installs once. Lessons from agentmemory:
   - Hooks must be **fire-and-forget** (#221). No `await fetch()` blocking session start.
   - Sub-second hard timeouts on the writer side (`tokio::time::timeout`).
   - All hooks → single HTTP/Unix-socket POST → server queues → returns 202
@@ -129,6 +137,17 @@ Three scheduled MCP operations:
 
 Decay/forget runs as a separate `memory_forget_sweep` job: applies the retention formula; soft-deletes via `is_latest=false` + `superseded_at`; hard-deletes only after 180 days *and* zero accesses. Never silently destroys anything user-pinned.
 
+Auto-improvement work stays separate from normal session consolidation. The
+reviewer notes and staged design are in
+[`docs/auto-improvement-loop.md`](auto-improvement-loop.md). The short version:
+learning review is scheduled for newly completed sessions in every project when
+an LLM provider is configured, and manual CLI/admin/MCP runs remain available for
+catch-up or targeted reruns. Scheduling and approval are separate: `[auto_improve.scheduler]`
+controls background review, while `[auto_improve] require_approval = true` keeps
+scheduled and manual proposals pending for human approval instead of applying
+them automatically. All writes remain scoped through the shared resolver/auth
+paths and must not mutate the active agent context mid-turn.
+
 ## 9. Cross-agent handoff
 
 A first-class typed protocol, shared state:
@@ -148,13 +167,13 @@ struct Handoff {
 }
 ```
 
-MCP tools `memory_handoff_begin` (writes a handoff page tagged `state=open`) and `memory_handoff_accept` (acknowledges, returns the handoff content, marks `accepted_by`). The user can stop Claude Code, start Codex, and Codex's session-start hook fetches the latest open handoff for the cwd.
+MCP tools `memory_handoff_begin` (writes a handoff row tagged `state=open`), `memory_handoff_accept` (acknowledges, returns the handoff content, marks `accepted_by`), and `memory_handoff_cancel` (marks an exact open handoff id expired when it was created by mistake). The user can stop Claude Code, start Codex, and Codex's session-start hook fetches the open handoff for the cwd. The cwd is matched by path-boundary (the prior art's check), not exact equality: a handoff left in `/repo` is delivered to a session in `/repo/api`, but never to `/repo-other`. A manual `memory_handoff_begin` handoff is stored with no cwd and so is project-wide, and is preferred over the auto SessionEnd handoff (then the most specific cwd, then the most recent) so an explicit "where we left off" baton is never shadowed by the heuristic one.
 
 agentmemory has this informally (`/handoff` skill); we make it explicit from day one because every research report flagged cross-agent as the v0.1 weak spot.
 
 ## 10. MCP tool surface - narrow on purpose
 
-basic-memory has ~25 tools, agentmemory has 53. Both have user confusion as a result. v1 ships 11 tools:
+basic-memory has ~25 tools, agentmemory has 53. Both have user confusion as a result. The current v1 surface is still deliberately narrow:
 
 | Tool | Purpose | Annotation |
 |---|---|---|
@@ -165,20 +184,32 @@ basic-memory has ~25 tools, agentmemory has 53. Both have user confusion as a re
 | `memory_explore` | LLM-composed prose digest over `memory_briefing`; degrades to JSON without a provider | read-only |
 | `memory_handoff_begin` | Mark session boundary, write handoff | destructive |
 | `memory_handoff_accept` | Fetch + ack the latest open handoff | destructive |
+| `memory_handoff_cancel` | Mark an exact mistakenly-created open handoff expired | destructive |
 | `memory_consolidate` | LLM-driven page rewrite (`multi_page=true` for atomic fan-out) | destructive |
+| `memory_auto_improve` | Manual learning review for a completed session; the server also schedules review for new sessions, and manual-review opt-in keeps proposals pending | write |
+| `memory_write_page` | Write durable wiki knowledge on explicit user request | destructive |
+| `memory_read_page` | Read a full page body by exact path or top search hit | read-only |
+| `memory_delete_page` | Delete a single exact-path page with admission hooks | destructive |
 | `memory_forget_sweep` | Retention sweep (M8); soft-delete below cold threshold; `dry_run=true` previews | destructive |
 | `memory_lint` | Rule-based + optional LLM contradiction findings → `wiki/_lint/<date>.md` | destructive |
-| `memory_install_self_routing` | Returns the canonical CLAUDE.md / AGENTS.md routing block + per-agent filename hints | read-only |
+| `memory_install_self_routing` | Returns the canonical slim CLAUDE.md / AGENTS.md routing block, managed Agent Skill payloads, target hints, and overwrite guidance | read-only |
 
 Tool param aliases stay narrow: shipped aliases cover `query|q|search` and
 `limit|n|top_k`; project and cwd parameters use canonical names unless the
 code adds a concrete alias.
+
+Managed ai-memory Agent Skills are prompt packaging for this tool-routing
+guidance only. They are installed as ordinary `SKILL.md` files so agents can
+progressively load detailed instructions, but ai-memory does not store durable
+memory in them and does not include a runtime skill router.
 
 ## 11. Identity & project scoping (3-tuple from day one)
 
 Lesson from basic-memory's v0.20 trauma: `(workspace, project, page_path)`. Even if v1 ships single-workspace, the schema and every API/tool param encodes the full 3-tuple. No retrofits.
 
 Project resolution chain: explicit param → server's default → cwd-based heuristic (match repo root) → error.
+
+**Install-time `project_strategy` default (#128).** `basename(cwd)` stays the v1 default, but an agent shell that `cd`s into a subdirectory and stays there silently forks the rest of the session into a phantom project named after the subdir. A `.ai-memory.toml` marker with `project_strategy = "repo-root"` fixes this (#16, #23, #111) but needs a marker in (or above) every repo; a runtime env-var fallback that the *user* sets was deliberately rejected in #16. `install-hooks --project-strategy repo-root` instead **bakes** the strategy into the generated hook command (and the OpenCode / OMP / OpenClaw plugins) at install time — the same status as the already-baked `AI_MEMORY_AUTH_TOKEN` / `AI_MEMORY_HOOK_URL` / `--data-dir`, not a user runtime override. This is a client/install-time-only change: the server already parses `project_strategy=repo-root`. A marker's own `project_strategy` / `project` still win, and the default stays `basename` (baking nothing) so existing installs are byte-identical.
 
 ## 12. Operability
 
@@ -205,7 +236,7 @@ To stay scoped:
 - No alternative embedded vector backends (sqlite-vec only).
 - No alternative graph DB (SQL recursive CTEs only).
 - No multimodal (text only).
-- No "skills" / slash-command bundle in v1 (agentmemory plugin format) - focus on hooks + MCP first.
+- No general "skills" / slash-command bundle in v1 (agentmemory plugin format). The narrow exception is the managed ai-memory Agent Skills that package routing guidance for agents; hooks + MCP remain the product surface.
 - No LongMemEval-style benchmark harness in v1 - add in v0.4.
 
 ## 14. Mistakes-to-avoid checklist (from issue research)
@@ -218,7 +249,7 @@ Top-line rules carved into the codebase:
 4. Hooks fire-and-forget (agentmemory #221, #143).
 5. No background-task index-after-return; either sync or `index_status: pending` (basic-memory #763).
 6. 3-tuple identity from day one (basic-memory #783/#834).
-7. Vector index records `{provider, model, dim}`; refuse on mismatch (agentmemory #469).
+7. Vector index records `{provider, model, dim}`; ignore stale vectors and warn on mismatch (agentmemory #469).
 8. Embedding cache path absolute, not `/tmp` (basic-memory #741).
 9. Watcher heartbeat + reconciliation pass (basic-memory #580/#758/#798).
 10. Live-process check before destructive ops (basic-memory #765).

@@ -47,4 +47,31 @@ pub enum StoreError {
     /// The supplied project name failed validation (empty, slash, etc.).
     #[error("invalid project name: {0}")]
     InvalidProjectName(String),
+
+    /// A lookup expected a row that was not present (e.g. moving a project
+    /// that no longer exists in the source workspace — typically a race or
+    /// caller-invariant violation).
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// A UNIQUE constraint was violated by an insert (e.g. duplicate
+    /// `users.username` / `users.email`). The string carries a
+    /// human-readable explanation the CLI / admin endpoint surfaces
+    /// verbatim.
+    #[error("duplicate: {0}")]
+    Duplicate(String),
+
+    /// An OS primitive failed (e.g. the CSPRNG read inside
+    /// [`crate::users::generate_token`]). Carries the OS error
+    /// description.
+    #[error("os error: {0}")]
+    Os(String),
+
+    /// A persisted row contains malformed data.
+    #[error("malformed record: {0}")]
+    MalformedRecord(String),
+
+    /// A requested state transition is not allowed.
+    #[error("invalid state: {0}")]
+    InvalidState(String),
 }

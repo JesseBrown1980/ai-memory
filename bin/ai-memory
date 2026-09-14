@@ -15,6 +15,10 @@
 #   AI_MEMORY_DOCKER        docker command (default: docker; e.g. "podman")
 #   AI_MEMORY_DATA_VOLUME   named volume mounted at /data (default: ai-memory-data)
 #   AI_MEMORY_DATA_DIR      host path to bind-mount at /data instead (rare)
+#   AI_MEMORY_SERVER_URL    server URL for thin-client commands; if unset,
+#                           the wrapper reaches the host loopback server
+#                           started by the README quick start.
+#   COPILOT_GITHUB_TOKEN    GitHub token for AI_MEMORY_LLM_PROVIDER=copilot
 #   AI_MEMORY_NO_TTY=1      force non-interactive even on a real tty
 #   AI_MEMORY_NO_VERSION_CHECK=1  skip the once-per-day update check
 set -euo pipefail
@@ -110,7 +114,14 @@ cmd_upgrade() {
   if [ -d "${HOOKS_STAGE_DIR}" ]; then
     for d in "${HOOKS_STAGE_DIR}"/*/; do
       [ -d "${d}" ] || continue
-      found_agents+=("$(basename "${d}")")
+      name="$(basename "${d}")"
+      # `lib` (and any `_`-prefixed dir) holds shared hook helpers sourced
+      # by the per-agent scripts — it is NOT an agent. Skip it so we don't
+      # run `install-hooks --agent lib`, which clap rejects. (issue #38)
+      case "${name}" in
+        lib | _*) continue ;;
+      esac
+      found_agents+=("${name}")
     done
   fi
 
@@ -123,6 +134,7 @@ cmd_upgrade() {
       # the seven hook keys we own get replaced; everything else
       # (other hooks the user wired up) survives untouched.
       echo "    ai-memory install-hooks --agent ${agent} --apply"
+      echo "      (uses AI_MEMORY_SERVER_URL/AI_MEMORY_AUTH_TOKEN or the existing ai-memory MCP entry when present)"
       AI_MEMORY_NO_VERSION_CHECK=1 \
       "$0" install-hooks --agent "${agent}" --apply \
         || echo "      (skipped — re-run with the same --server-url / --auth-token used originally)"
@@ -201,6 +213,13 @@ if [ -z "${AI_MEMORY_NO_TTY:-}" ] && [ -t 0 ] && [ -t 1 ]; then
   TTY_ARGS=(-it)
 fi
 
+# The CLI runs INSIDE the container but renders hook config for the HOST, which
+# has no local ai-memory binary. Native installs default to `posix-native` (the
+# binary hook command); the wrapper must NOT inherit that or it would bake the
+# *container's* binary path into the host's hook config. Force the shell-script
+# platform (`posix`) unless the operator chose one explicitly.
+export AI_MEMORY_HOOK_PLATFORM="${AI_MEMORY_HOOK_PLATFORM:-posix}"
+
 ENV_ARGS=()
 for var in \
   AI_MEMORY_SERVER_URL \
@@ -208,6 +227,7 @@ for var in \
   AI_MEMORY_LLM_PROVIDER \
   AI_MEMORY_LLM_MODEL \
   AI_MEMORY_LLM_BASE_URL \
+  AI_MEMORY_COPILOT_CLIENT_ID \
   AI_MEMORY_EMBEDDING_PROVIDER \
   AI_MEMORY_EMBEDDING_MODEL \
   AI_MEMORY_EMBEDDING_BASE_URL \
@@ -217,6 +237,9 @@ for var in \
   AI_MEMORY_HOOKS_HOST_ROOT \
   ANTHROPIC_API_KEY \
   OPENAI_API_KEY \
+  COPILOT_GITHUB_TOKEN \
+  GITHUB_COPILOT_API_TOKEN \
+  COPILOT_API_URL \
   VOYAGE_API_KEY \
   LLM_API_KEY \
   RUST_LOG
@@ -225,6 +248,112 @@ do
     ENV_ARGS+=(-e "${var}")
   fi
 done
+
+# The wrapper itself runs the CLI inside a short-lived helper container, while
+# the README server runs in the long-lived ai-memory container and publishes
+# 127.0.0.1:49374 on the host. Inside a normal bridge-network helper,
+# 127.0.0.1 would mean "this helper container", so thin-client commands like
+# `status` and `bootstrap` could not reach the default server.
+NETWORK_ARGS=()
+# Default: map the container process to the host user so files written
+# through bind mounts (~/.claude/settings.json, $PWD/, …) stay editable
+# by the invoking user. macOS is one exception (see Darwin arm); rootless
+# Docker is the other (see the WRITES_HOST_FILES check below).
+USER_ARGS=(-u "$(id -u):$(id -g)")
+
+# Does this invocation RENDER host-side agent config? install-mcp,
+# install-hooks and setup-agent bake a server URL into files the *host*
+# agent reads (the MCP `url` and the `AI_MEMORY_HOOK_URL=…` on every hook
+# command). Thin-client commands (status, search, bootstrap, …) instead make
+# HTTP calls FROM this helper container to the server. On macOS those two
+# needs require different hosts, so the Darwin arm keys off this flag to pick
+# a host-reachable URL for config vs. a container-reachable URL for HTTP.
+# (issue #107)
+RENDERS_HOST_CONFIG=0
+WRAPPER_SUBCOMMAND=""
+WRAPPER_ARGS=("$@")
+idx=0
+while [ "${idx}" -lt "${#WRAPPER_ARGS[@]}" ]; do
+  arg="${WRAPPER_ARGS[$idx]}"
+  case "${arg}" in
+    --data-dir | --config)
+      idx=$((idx + 2))
+      ;;
+    --data-dir=* | --config=*)
+      idx=$((idx + 1))
+      ;;
+    --*)
+      idx=$((idx + 1))
+      ;;
+    *)
+      WRAPPER_SUBCOMMAND="${arg}"
+      break
+      ;;
+  esac
+done
+WRITES_HOST_FILES=0
+case "${WRAPPER_SUBCOMMAND}" in
+    install-mcp | install-hooks | setup-agent)
+      RENDERS_HOST_CONFIG=1
+      WRITES_HOST_FILES=1
+      ;;
+    # uninstall edits the same host agent-config files the install-*
+    # commands write; backup writes its tarball to a host path. Both go
+    # through the same $HOME/$PWD bind mounts, so they need the same
+    # rootless-Docker UID treatment.
+    install-instructions | install-skills | uninstall | backup)
+      WRITES_HOST_FILES=1
+      ;;
+esac
+
+# Rootless Docker runs the whole daemon inside its own user namespace, where
+# container UID 0 maps back to the invoking host user, but any *non-zero*
+# UID we pass (e.g. our own "$(id -u):$(id -g)" above) is instead routed
+# through a separate subordinate-UID range (/etc/subuid, typically 100000+)
+# that has no relation to real host file ownership. So under rootless
+# Docker, "-u <host-uid>:<host-gid>" writes end up owned by an unmapped
+# UID and every bind-mounted write (~/.claude/settings.json, the hook
+# staging dir, $PWD/CLAUDE.md, skill directories, …) fails with
+# EACCES/ENOENT. Running as UID 0 instead hits rootlesskit's primary
+# mapping and lands as the real host user. Only do this for commands that
+# write to a host bind mount: other commands only touch the /data named
+# volume, which isn't host-visible and doesn't have this problem, so leave
+# their UID mapping alone.
+if [ "${WRITES_HOST_FILES}" -eq 1 ] \
+   && "${DOCKER}" info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
+  USER_ARGS=(-u 0:0)
+fi
+
+case "$(uname -s 2>/dev/null || true)" in
+  Linux)
+    if [ -z "${AI_MEMORY_SERVER_URL:-}" ]; then
+      NETWORK_ARGS=(--network host)
+    fi
+    ;;
+  Darwin)
+    # macOS has no Docker host networking, so a thin-client command reaches
+    # the host-published loopback server from this helper container via Docker
+    # Desktop's host alias. But install-mcp/install-hooks/setup-agent RENDER
+    # the URL into the *host* agent config, and host.docker.internal does NOT
+    # resolve on the host — baking it in silently breaks MCP and every capture
+    # hook. So for those commands we leave AI_MEMORY_SERVER_URL unset, letting
+    # the CLI render its host-reachable default (http://127.0.0.1:49374).
+    # (issue #107)
+    if [ -z "${AI_MEMORY_SERVER_URL:-}" ] && [ "${RENDERS_HOST_CONFIG}" -eq 0 ]; then
+      ENV_ARGS+=(-e "AI_MEMORY_SERVER_URL=http://host.docker.internal:49374")
+    fi
+    # On macOS, Docker Desktop handles file-sharing permissions via its
+    # gRPC/SSH layer.  Passing -u <host-uid>:<host-gid> causes a UID
+    # mismatch: the data volume is typically owned by the container's
+    # internal uid 1000 (the ai-memory user), but the host UID on macOS
+    # is usually 501/502.  The one-shot wrapper container then cannot
+    # create log files or write to the data dir, crashing with
+    # "Permission denied" in the rolling file appender.
+    # Omitting -u lets the container run as its default (uid 1000)
+    # which matches the volume owner.
+    USER_ARGS=()
+    ;;
+esac
 
 # Mount the data dir at /data so commands that open the store
 # (status, bootstrap, search, write-page, lint, embed, …) see the
@@ -257,13 +386,14 @@ fi
 # binary can derive the *real* host-side project name from it. The
 # `commands::resolve_project_name` helper checks this env var first
 # and falls back to the cwd basename only if it's unset.
-exec "${DOCKER}" run --rm "${TTY_ARGS[@]}" \
+exec "${DOCKER}" run --rm ${TTY_ARGS[@]+"${TTY_ARGS[@]}"} \
+  ${NETWORK_ARGS[@]+"${NETWORK_ARGS[@]}"} \
   -v "${HOME}:${HOME}" \
   -v "${PWD}:/work" \
   -w /work \
   -e HOME="${HOME}" \
   -e AI_MEMORY_HOST_CWD="${PWD}" \
-  -u "$(id -u):$(id -g)" \
+  ${USER_ARGS[@]+"${USER_ARGS[@]}"} \
   "${DATA_ARGS[@]}" \
-  "${ENV_ARGS[@]}" \
+  ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} \
   "${IMAGE}" "$@"

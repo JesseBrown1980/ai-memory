@@ -1,17 +1,17 @@
 //! Canonical CLAUDE.md / AGENTS.md routing snippet.
 //!
-//! The agent only proactively calls `memory_query` / `memory_recent` / etc.
-//! when the project's CLAUDE.md tells it WHEN to. This module owns the
-//! markdown block that defines that "intent → tool" routing table.
+//! This module owns the slim always-loaded base guidance that points agents at
+//! the ai-memory MCP server and, when installed, the detailed ai-memory Agent
+//! Skills.
 //!
 //! Two callers consume it:
 //!
 //! - `ai-memory-cli`'s `install-instructions` subcommand — writes the
 //!   block into `./CLAUDE.md` directly from the host.
 //! - `ai-memory-mcp`'s `memory_install_self_routing` MCP tool — returns
-//!   the block to the agent, which then uses its own Write/Edit tool
-//!   to land it in the target file (the MCP server can't reach the
-//!   agent's host filesystem).
+//!   the block plus managed skill files to the agent, which then uses its
+//!   own Write/Edit tool to update the target file and skill root (the MCP
+//!   server can't reach the agent's host filesystem).
 //!
 //! Keeping the snippet in one constant means "what gets written" stays
 //! consistent across both paths; updating it once propagates.
@@ -30,60 +30,63 @@ pub const SNIPPET_BODY: &str = r#"
 ## Long-term memory (ai-memory)
 
 This project uses [ai-memory](https://github.com/akitaonrails/ai-memory)
-for cross-session continuity. **Lifecycle hooks already capture every
-prompt + tool call automatically.** You never need to manually write
-notes; the SessionStart hook auto-fetches pending handoffs and the
-SessionEnd hook auto-consolidates. Just *use* the read tools.
+for cross-session continuity.
 
-### When to reach for each tool
+**Default to the current project - always.** Every ai-memory tool
+auto-scopes to the project resolved from your session's working
+directory. **Do NOT pass `project`, `workspace`, or `cwd` arguments unless
+the user explicitly references a *different* project by name** (e.g. "what
+did we decide in the `other-app` project?"). Phrases like "this project",
+"here", "we", "our work", and "where did we leave off" all mean the
+*current* project, so call tools with no scoping args.
 
-The user can express any of the intents below in plain English —
-match the intent to the tool. They do not need to name the tool.
+This default assumes the MCP client can identify the current agent
+session. Static MCP clients in parallel sessions for the same user cannot
+forward the real agent session id automatically; pass explicit
+`workspace` + `project` / `scopes`, or use a session-aware bridge that
+forwards the lifecycle-hook session id on MCP calls.
 
-| User says / situation | Tool |
-|---|---|
-| "have we discussed X?" / "search memory for Y" / before proposing architecture | `memory_query` |
-| "what's been going on" / "show recent activity" (light) | `memory_recent` |
-| "is ai-memory healthy?" / "how big is the wiki?" | `memory_status` |
-| "give me the stats" / structured snapshot for the agent to consume | `memory_briefing` |
-| "catch me up" / "I've been away" / "what's important right now?" / open-ended exploration | `memory_explore` |
-| "where did we leave off?" — and you see a `📥 ai-memory: pending handoff` block in your context | already done — answer from that block; do NOT re-call `memory_handoff_accept` |
-| "where did we leave off?" — and no such block is visible | `memory_handoff_accept` (rare; the SessionStart hook usually got there first) |
-| "save context for the next session" / wrapping up | `memory_handoff_begin` (terse summary; put detail in `open_questions` + `next_steps` bullets) |
-| "consolidate this session" / "compile what we learned" (usually automatic) | `memory_consolidate` |
-| "audit the wiki" / "find contradictions" / "what rules should we add?" | `memory_lint` |
-| "prune old pages" / "memory cleanup" | `memory_forget_sweep` |
+**Lifecycle hooks already capture every prompt and tool call
+automatically.** Do not manually write routine notes. Only write durable
+memory when the user explicitly asks to remember or annotate something
+permanently.
 
-`memory_explore` is the right default for the "I want to know what's
-going on" use case — it returns a prose digest whose verbosity
-scales automatically to how long it's been since the last activity
-(< 1 h → one line; > 30 days → full catchup).
+### Use the installed ai-memory Agent Skills
+
+Detailed tool-routing guidance lives in the installed ai-memory Agent
+Skills. When a task matches an installed ai-memory Agent Skill, load and
+follow that skill before calling ai-memory tools. The skills cover memory
+retrieval, handoffs, durable pages, learning maintenance, and routing
+install or refresh work.
 
 ### When you write a project rule, write it here
 
 If you're about to write a durable project rule ("always X", "never
-Y", "all PRs must …"), this rules file (CLAUDE.md for Claude Code;
-AGENTS.md for Codex / OpenCode / Cursor / Gemini CLI; whichever
-convention your agent uses) is where it belongs. ai-memory's lint
-pass surfaces the same hint automatically when a `kind: rule` page
-lands in `_rules/`.
+Y", "all PRs must ..."), write it in the project's canonical agent instruction file.
+Many projects use CLAUDE.md for Claude Code and
+AGENTS.md for Codex / OpenCode / Cursor / Gemini CLI, but if the project
+says one file is canonical, use that file.
 
 ### Refreshing this snippet
 
-This block is maintained by ai-memory. Two ways to refresh it with
-the latest binary's recommended copy:
+This block is maintained by ai-memory. Two ways to refresh it with the
+latest binary's recommended copy:
 
 - **From the agent** (no terminal needed): ask "refresh the ai-memory
-  routing in this project" — the agent calls
-  `memory_install_self_routing`, picks the right filename for itself
-  (Claude Code → `CLAUDE.md`; Codex / OpenCode / Cursor / Gemini →
-  `AGENTS.md`), and uses its Write / Edit tool to land the block.
+  routing in this project". The agent calls `memory_install_self_routing`,
+  picks the right filename for itself (Claude Code -> `CLAUDE.md`; Codex /
+  OpenCode / Cursor / Gemini -> `AGENTS.md`), uses its Write / Edit tool
+  to replace or append the returned `markered_block` while preserving
+  non-ai-memory user content, then writes or updates each returned
+  `managed_skills` item under the selected skill root from `target_hints`
+  using its `relative_path`.
 - **From the CLI**: `ai-memory install-instructions` (defaults to
-  `CLAUDE.md`; pass `--target AGENTS.md` for non-Claude agents).
+  `CLAUDE.md`; pass `--target AGENTS.md` for non-Claude agents or projects
+  that use `AGENTS.md` as the canonical instruction file).
 
 Both are idempotent: re-runs replace the block bracketed by
-`<!-- ai-memory:start -->` / `<!-- ai-memory:end -->` markers
-without disturbing the rest of the file.
+`<!-- ai-memory:start -->` / `<!-- ai-memory:end -->` markers without
+disturbing the rest of the file.
 "#;
 
 /// Build the full markered block that should land in CLAUDE.md /

@@ -13,6 +13,10 @@ use ai_memory_core::{
 };
 use jiff::tz::TimeZone;
 
+const RAW_OBSERVATION_MAX_LINES: usize = 500;
+const RAW_OBSERVATION_HEAD_LINES: usize = 250;
+const RAW_OBSERVATION_TAIL_LINES: usize = RAW_OBSERVATION_MAX_LINES - RAW_OBSERVATION_HEAD_LINES;
+
 /// Build a [`NewPage`] from the observations collected during a session.
 ///
 /// The returned page is *always* under `sessions/<session-id>.md` so each
@@ -42,6 +46,7 @@ pub fn synthesize_session_page(
         }),
         pinned: false,
         links: Vec::new(),
+        author_id: None,
     }
 }
 
@@ -70,7 +75,13 @@ fn render_body(session_id: SessionId, observations: &[Observation], title: &str)
             ObservationKind::SessionStart => start = Some(obs),
             ObservationKind::SessionEnd => end = Some(obs),
             ObservationKind::UserPrompt => prompts.push(obs),
-            ObservationKind::PostToolUse | ObservationKind::PreToolUse if !obs.title.is_empty() => {
+            // Count only PostToolUse — each tool call produces both a
+            // PreToolUse and a PostToolUse observation, so counting both
+            // doubles every reported number ("Bash: 4" for two real calls).
+            // PostToolUse is the "completed call" event; pre-only calls
+            // that never produced a post (cancellations) are intentionally
+            // excluded.
+            ObservationKind::PostToolUse if !obs.title.is_empty() => {
                 *tool_counts.entry(obs.title.as_str()).or_insert(0) += 1;
             }
             _ => {}
@@ -107,17 +118,49 @@ fn render_body(session_id: SessionId, observations: &[Observation], title: &str)
     }
 
     buf.push_str("## Raw observations\n\n");
-    for obs in observations {
-        buf.push_str(&format!(
-            "- `{}` @ {} — {}\n",
-            obs.kind.as_str(),
-            human_ts(&obs.created_at),
-            obs.title.chars().take(80).collect::<String>(),
-        ));
-    }
+    render_raw_observations(&mut buf, observations);
 
     buf.push_str("\n_Synthesised by ai-memory (M3, no-LLM heuristic)._\n");
     buf
+}
+
+fn render_raw_observations(buf: &mut String, observations: &[Observation]) {
+    if observations.len() <= RAW_OBSERVATION_MAX_LINES {
+        for obs in observations {
+            render_raw_observation(buf, obs);
+        }
+        return;
+    }
+
+    for obs in &observations[..RAW_OBSERVATION_HEAD_LINES] {
+        render_raw_observation(buf, obs);
+    }
+    let omitted = observations.len() - RAW_OBSERVATION_HEAD_LINES - RAW_OBSERVATION_TAIL_LINES;
+    buf.push_str(&format!(
+        "\n_... {omitted} raw observations omitted from the middle (showing first {RAW_OBSERVATION_HEAD_LINES} and last {RAW_OBSERVATION_TAIL_LINES})._\n\n",
+    ));
+    for obs in &observations[observations.len() - RAW_OBSERVATION_TAIL_LINES..] {
+        render_raw_observation(buf, obs);
+    }
+}
+
+fn render_raw_observation(buf: &mut String, obs: &Observation) {
+    let kind = observation_kind_label(obs);
+    buf.push_str(&format!(
+        "- `{}` @ {} — {}\n",
+        kind,
+        human_ts(&obs.created_at),
+        obs.title.chars().take(80).collect::<String>(),
+    ));
+}
+
+fn observation_kind_label(obs: &Observation) -> String {
+    match (&obs.extension, &obs.source_event) {
+        (Some(extension), Some(source_event)) => {
+            format!("{} [{}:{}]", obs.kind.as_str(), extension, source_event)
+        }
+        _ => obs.kind.as_str().to_string(),
+    }
 }
 
 fn human_ts(ts: &jiff::Timestamp) -> String {
@@ -139,6 +182,8 @@ mod tests {
             workspace_id: WorkspaceId::new(),
             project_id: ProjectId::new(),
             kind,
+            extension: None,
+            source_event: None,
             title: title.into(),
             body: String::new(),
             importance: 5,
@@ -163,11 +208,17 @@ mod tests {
 
     #[test]
     fn body_includes_tool_counts_and_prompts() {
+        // Each real tool call produces a Pre+Post pair. The render must
+        // report one entry per call (not one per observation), so two
+        // Edit calls = 2 (not 4) and one Bash call = 1 (not 2).
         let observations = vec![
             obs(ObservationKind::SessionStart, "session"),
             obs(ObservationKind::UserPrompt, "build the thing"),
+            obs(ObservationKind::PreToolUse, "Edit"),
             obs(ObservationKind::PostToolUse, "Edit"),
+            obs(ObservationKind::PreToolUse, "Edit"),
             obs(ObservationKind::PostToolUse, "Edit"),
+            obs(ObservationKind::PreToolUse, "Bash"),
             obs(ObservationKind::PostToolUse, "Bash"),
             obs(ObservationKind::SessionEnd, "session"),
         ];
@@ -181,5 +232,84 @@ mod tests {
         assert!(page.body.contains("`Edit`: 2"));
         assert!(page.body.contains("`Bash`: 1"));
         assert!(page.body.contains("build the thing"));
+    }
+
+    #[test]
+    fn pre_only_tool_calls_are_not_counted() {
+        // A PreToolUse without a matching PostToolUse (cancelled / crashed
+        // mid-call) intentionally drops out of the count rather than
+        // inflating it.
+        let observations = vec![
+            obs(ObservationKind::PreToolUse, "Bash"),
+            obs(ObservationKind::PreToolUse, "Bash"),
+            obs(ObservationKind::PostToolUse, "Bash"),
+        ];
+        let page = synthesize_session_page(
+            WorkspaceId::new(),
+            ProjectId::new(),
+            SessionId::new(),
+            &observations,
+        );
+        assert!(page.body.contains("`Bash`: 1"));
+    }
+
+    #[test]
+    fn body_includes_opt_in_extension_source_event() {
+        let mut custom = obs(ObservationKind::Other, "Lead contacted");
+        custom.extension = Some("fstech".into());
+        custom.source_event = Some("lead.contact".into());
+
+        let page = synthesize_session_page(
+            WorkspaceId::new(),
+            ProjectId::new(),
+            SessionId::new(),
+            &[custom],
+        );
+
+        assert!(page.body.contains("`other [fstech:lead.contact]`"));
+    }
+
+    #[test]
+    fn raw_observations_small_session_includes_all_entries() {
+        let observations: Vec<Observation> = (0..5)
+            .map(|i| obs(ObservationKind::Other, &format!("entry-{i}")))
+            .collect();
+
+        let page = synthesize_session_page(
+            WorkspaceId::new(),
+            ProjectId::new(),
+            SessionId::new(),
+            &observations,
+        );
+
+        for i in 0..5 {
+            assert!(page.body.contains(&format!("entry-{i}")));
+        }
+        assert!(!page.body.contains("raw observations omitted"));
+    }
+
+    #[test]
+    fn raw_observations_large_session_omits_middle_with_count() {
+        let observations: Vec<Observation> = (0..600)
+            .map(|i| obs(ObservationKind::Other, &format!("entry-{i}")))
+            .collect();
+
+        let page = synthesize_session_page(
+            WorkspaceId::new(),
+            ProjectId::new(),
+            SessionId::new(),
+            &observations,
+        );
+
+        assert!(page.body.contains("entry-0"));
+        assert!(page.body.contains("entry-249"));
+        assert!(!page.body.contains("entry-250"));
+        assert!(!page.body.contains("entry-349"));
+        assert!(page.body.contains("entry-350"));
+        assert!(page.body.contains("entry-599"));
+        assert!(
+            page.body
+                .contains("100 raw observations omitted from the middle")
+        );
     }
 }

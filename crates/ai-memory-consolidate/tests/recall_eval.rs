@@ -133,6 +133,9 @@ async fn recall_at_5_baseline() {
             tier: Tier::Semantic,
             pinned: false,
             title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
         })
         .await
         .expect("write page");
@@ -189,6 +192,9 @@ async fn graph_neighbor_expansion_recovers_linked_page() {
         tier: Tier::Semantic,
         pinned: false,
         title: None,
+        admission_ctx: None,
+        author_id: None,
+        actor: ai_memory_core::ActorContext::anonymous(),
     })
     .await
     .expect("write target");
@@ -201,6 +207,9 @@ async fn graph_neighbor_expansion_recovers_linked_page() {
         tier: Tier::Semantic,
         pinned: false,
         title: None,
+        admission_ctx: None,
+        author_id: None,
+        actor: ai_memory_core::ActorContext::anonymous(),
     })
     .await
     .expect("write source");
@@ -273,6 +282,8 @@ async fn raw_observation_fallback_recovers_detail_when_wiki_misses() {
             workspace_id: ws,
             project_id: proj,
             kind: ObservationKind::UserPrompt,
+            extension: None,
+            source_event: None,
             title: "raw prompt".into(),
             body: "raw fallback detail mentions capybara exactly once".into(),
             importance: 5,
@@ -306,7 +317,7 @@ async fn measure_recall(
     let mut hits = 0_usize;
     for (query, expected) in PROBES {
         let results = if let Some(emb) = &embedder {
-            let qv = emb.embed(query).await.expect("embed query");
+            let qv = emb.embed_query(query).await.expect("embed query");
             store
                 .reader
                 .hybrid_search(

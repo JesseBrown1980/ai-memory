@@ -1,5 +1,7 @@
 # Rust build artefacts.
 /target/
+/companions/*/target/
+/dist/
 **/*.rs.bk
 **/*.rs.orig
 
@@ -29,6 +31,7 @@ perf.data*
 # Sandbox marker (not project content).
 .ai-jail
 .claude/
+.slim/deepwork/
 evals/runs/
 
 # ai-memory atomic-write backups (apply_atomic in apply_shared.rs)

@@ -5,29 +5,51 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::config::Config;
 
 pub mod apply_shared;
+pub mod audit_contamination;
+pub mod auth;
+pub mod auto_improve;
+pub mod auto_improve_report;
 pub mod backup;
 pub mod bootstrap;
+pub mod checkpoints;
 pub mod commit;
+pub mod curator;
+pub mod data_purge;
+pub mod delete_page;
 pub mod embed;
+pub mod finalize_session;
 pub mod forget_sweep;
 pub mod generate_auth_token;
+pub mod hook;
+pub mod hook_capture;
+pub mod hook_drain_process;
+pub mod hook_spool;
 pub mod init;
 pub mod install_hooks;
 pub mod install_instructions;
 pub mod install_mcp;
+pub mod install_skills;
 pub mod lint;
 pub mod llm_test;
+pub mod move_project;
 pub mod openclaw_plugin;
+pub mod path_util;
+pub mod pending_writes;
 pub mod purge_project;
+pub mod read_page;
+pub mod reindex;
 pub mod rename_project;
 pub mod render_shared;
 pub mod reorg;
 pub mod reset;
 pub mod restore;
+pub mod restore_page;
 pub mod search;
 pub mod serve;
 pub mod setup_agent;
 pub mod status;
+pub mod uninstall;
+pub mod user;
 pub mod write_page;
 
 /// Resolve the effective project name for a client command.
@@ -86,25 +108,25 @@ pub(crate) fn resolve_project_name(config: &Config, explicit: Option<&str>) -> R
         );
     }
 
-    if let Ok(root) = ai_memory_consolidate::discover_repo_root(std::path::Path::new("."))
-        && let Some(name) = root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-    {
-        return Ok(name.to_string());
+    // Shared with the hook router via `derive_project_name` so the CLI
+    // and hooks agree on what "the project for this cwd" means. The
+    // `MainRepoRoot` strategy walks worktrees back to the main repo
+    // — a session in `~/repo-worktrees/feature-x/` and one in the
+    // main checkout resolve to the same project name (the main repo's
+    // basename), instead of fragmenting into separate projects.
+    // Aligned change from the earlier CLI behaviour (which used the
+    // worktree-local `discover_repo_root`).
+    if let Some((name, _)) = ai_memory_consolidate::derive_project_name(
+        &cwd,
+        ai_memory_consolidate::ProjectNameStrategy::MainRepoRoot,
+    ) {
+        return Ok(name);
     }
-    cwd.file_name()
-        .and_then(|s| s.to_str())
-        .map(str::to_string)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            anyhow!(
-                "could not derive project name from CWD ({}); \
-                 pass --project explicitly",
-                cwd.display()
-            )
-        })
+    Err(anyhow!(
+        "could not derive project name from CWD ({}); \
+         pass --project explicitly",
+        cwd.display()
+    ))
 }
 
 #[cfg(test)]

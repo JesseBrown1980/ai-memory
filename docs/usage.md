@@ -2,7 +2,7 @@
 
 This page covers what happens after ai-memory is installed: handoffs,
 compaction recovery, proactive memory queries, the web UI, and the
-project-rule routing snippet.
+managed routing snippet + Agent Skills package.
 
 ## Cross-agent handoff
 
@@ -25,6 +25,11 @@ If an agent has MCP but no lifecycle hook surface, ask it to call
 `memory_handoff_begin` before quitting. The next hooked agent can still
 consume that handoff automatically.
 
+If an agent creates a handoff by mistake, cancel it immediately with
+`memory_handoff_cancel` and the `handoff_id` returned by
+`memory_handoff_begin`. Cancelling marks the handoff expired, so the next
+session-start hook will not consume stale context.
+
 ## Compaction recovery
 
 When Claude Code or Codex compact their working context, the
@@ -37,8 +42,8 @@ though its raw chat history was compacted away.
 
 Hooks handle capture without prompting. Proactive querying depends on
 the agent knowing which MCP tool to call for each situation. Install the
-routing snippet into the project rules file once, then agents can use
-the wiki without you naming tools explicitly.
+managed routing package once: a slim always-loaded snippet points agents
+at the managed ai-memory Agent Skills that carry detailed tool routing.
 
 | You say | Agent calls | Effect |
 |---|---|---|
@@ -46,12 +51,22 @@ the wiki without you naming tools explicitly.
 | Before proposing architecture | `memory_query` | Checks prior decisions and gotchas before suggesting designs. |
 | "Catch me up" / "I've been away" | `memory_explore` | Prose digest whose verbosity scales with time since last activity. |
 | "Where did we leave off?" | Existing handoff block, or `memory_handoff_accept` if no block exists | Resumes from the latest pending handoff. |
-| "Save context for the next session" | `memory_handoff_begin` | Writes a terse handoff with open questions and next steps. |
-| "Consolidate this session" | `memory_consolidate` | Manually runs what session-end normally runs automatically. |
+| "Save context for the next session" | `memory_handoff_begin` | Writes a terse session-end handoff with open questions and next steps. Do not use for status or briefing requests. |
+| "Discard that handoff" / "I created a handoff by mistake" | `memory_handoff_cancel` | Marks an exact open handoff id expired before the next session can consume it. |
+| "Consolidate this session" | `memory_consolidate` | Manually runs LLM consolidation. Also runs on PreCompact, and at session end only when `AI_MEMORY_CONSOLIDATE_ON_SESSION_END` is set (off by default; session end otherwise writes a rule-based summary page). |
+| "What did we learn from this session?" / "what memory should we add?" | `memory_auto_improve` | Manually reviews the latest completed session by default. The server also runs scheduled auto-improvement for new completed sessions when an LLM is configured. `[auto_improve.scheduler] enabled = false` disables automatic review; `[auto_improve] require_approval = true` leaves scheduled and manual proposals in pending-writes for review. |
+| "Remember this permanently" / "add an annotation" | `memory_write_page` | Writes durable wiki knowledge; not a single-use handoff. |
+| "Delete this page" / "remove the note about X" | `memory_delete_page` | Removes a page by exact path. Pass `workspace` + `project` together when the page lives in a sibling workspace, so a project name shared between workspaces never silently routes the delete to the wrong slot. |
 | "Audit the wiki" / "any contradictions?" | `memory_lint` | Runs stale-page, contradiction, and rule-suggestion checks. |
-| "How big is the wiki?" / "stats?" | `memory_status`, `memory_briefing` | Counts and recent activity windows. |
+| "How big is the wiki?" / "stats?" | `memory_status`, `memory_briefing` | Counts and recent activity windows; `memory_briefing` is read-only. |
 
-## Install the routing snippet
+Agents should treat retrieved memory as operating guidance. When search returns
+matching `_rules/`, `gotchas/`, `procedures/`, or `decisions/` pages, read the
+full page before acting: rules are constraints, gotchas are preflight warnings,
+procedures are checklists, and decisions are settled architecture unless the
+user explicitly asks to revisit them.
+
+## Install the routing snippet and Agent Skills
 
 From an agent, say:
 
@@ -59,11 +74,14 @@ From an agent, say:
 Install ai-memory routing into this project.
 ```
 
-The agent calls `memory_install_self_routing`, receives the canonical
-snippet, and writes it to the right rules file (`CLAUDE.md` for Claude
-Code, `AGENTS.md` for Codex / OpenCode / Cursor / Gemini CLI). The
-block is wrapped in `<!-- ai-memory:start -->` and
-`<!-- ai-memory:end -->`, so re-runs replace it in place.
+The agent calls `memory_install_self_routing` and receives the slim
+`markered_block`, marker strings, rules-file hints, managed skill payloads,
+skill target hints, and overwrite guidance. It then uses its normal file-edit
+tool to preserve unrelated user content, replace or append the
+`<!-- ai-memory:start -->` / `<!-- ai-memory:end -->` block, and write each
+managed skill below the selected skill root. Skill files are ai-memory-managed
+only when they contain the managed marker, so unmanaged same-name skills should
+not be overwritten unless the human explicitly forces replacement.
 
 From a terminal:
 
@@ -71,11 +89,48 @@ From a terminal:
 ai-memory install-instructions
 ai-memory install-instructions --target AGENTS.md
 ai-memory install-instructions --print
+ai-memory install-instructions --no-skills
 ```
 
+`install-instructions` installs or updates managed skills by default. Use
+`--no-skills` only when you intentionally want a snippet-only refresh.
+The CLI replaces only the markered ai-memory block, preserves unrelated content,
+and writes a timestamped backup before changing an existing instruction file.
+`install-instructions --print` previews the instruction snippet only; use
+`install-skills --print` to preview skill payloads. Skill flags mirror
+`install-skills` with an `--skills-` prefix:
+`--skills-scope project|global`, `--skills-agent claude-code|agents|both`,
+`--skills-target-dir <dir>`, and `--skills-force`.
+
 Auto-detect extends `CLAUDE.md` when it exists, `AGENTS.md` when it
-exists, both when both exist, or creates `CLAUDE.md` when neither
-exists. Use `--target AGENTS.md` for non-Claude-only projects.
+exists, both when both exist, or creates `CLAUDE.md` when neither exists. Use
+`--target AGENTS.md` for non-Claude-only projects. The skill target follows the
+instruction target unless you override it: `CLAUDE.md` implies
+`.claude/skills`, `AGENTS.md` implies `.agents/skills`, and both files imply
+both skill roots.
+
+To refresh only the managed Agent Skills:
+
+```bash
+ai-memory install-skills
+ai-memory install-skills --scope global --agent agents
+ai-memory install-skills --agent both --print
+ai-memory install-skills --target-dir .custom/skills --force
+```
+
+Project-local skill roots are `.claude/skills` for Claude-compatible installs
+and `.agents/skills` for cross-client installs. Global roots are
+`~/.claude/skills` and `~/.agents/skills`. `--target-dir` points at an explicit
+skill root and bypasses scope/agent inference. `--print` previews target paths
+and `SKILL.md` contents. `--force` allows replacement of unmanaged same-name
+skills; without it, user-authored skills are preserved. Uninstall removes
+ai-memory-managed skills from the default project/global roots after marker
+validation; custom `--target-dir` roots are a manual cleanup path.
+
+This is prompt packaging only. ai-memory does not run a runtime skill router,
+does not store durable memory in `SKILL.md`, and does not turn the
+auto-improvement loop into a skill-authoring system. Durable knowledge still
+lives in the wiki.
 
 ## Bootstrap an existing project
 
@@ -95,6 +150,73 @@ sources to the running server. It requires an LLM provider on the
 server. See [Installation cookbook - bootstrap mid-project](install.md#bootstrap-mid-project)
 for flags, token budgets, and source priority.
 
+## Migrate from another memory tool
+
+When replacing an existing memory system, treat the old data as untrusted
+historical input until you curate it. Do not pipe raw transcripts or old memory
+stores directly into ai-memory.
+
+Migration checklist:
+
+1. Export the old memory or history before changing hooks.
+2. Keep the raw export as an archive, not as current project truth.
+3. Scrub secrets, tokens, credentials, API keys, and raw logs that should not
+   become durable memory.
+4. Curate the useful material into reviewed Markdown pages under a temporary
+   docs directory or directly into `concepts/`, `decisions/`, `gotchas/`,
+   `procedures/`, `notes/`, or `_rules/`.
+5. If this checkout might be ambiguous, add `.ai-memory.toml` to pin the intended
+   workspace/project before importing or installing hooks.
+6. Start `ai-memory serve` locally and confirm `ai-memory status` can reach the
+   server before touching existing client configs.
+7. Import curated material first; avoid importing the full legacy raw history.
+8. Verify expected pages are searchable with `memory_query` or `ai-memory search`.
+9. Configure MCP and lifecycle hooks for one client at a time.
+10. Only after ai-memory capture and retrieval work, disable the old memory
+    hooks, plugins, or MCP servers.
+11. Search each client config for stale references to the old tool and remove
+    stale `Authorization` headers or env vars if bearer auth changed.
+12. Restart each agent CLI after changing hooks, plugins, or MCP config.
+
+Client cleanup hints:
+
+- Claude Code: check plugins, hooks, old SessionStart injection, and MCP servers.
+- Codex: check MCP config plus session/user-prompt/tool/compaction/stop hooks.
+- Gemini CLI and Antigravity CLI: check `settings.json` or equivalent hook/MCP
+  config files.
+- OpenCode, OpenClaw, and OMP: check MCP config and plugin/extension directories;
+  move old memory plugins to a disabled/quarantine directory before deleting.
+- VS Code Copilot and Claude Desktop: these are usually MCP-only, so confirm
+  whether the old tool was providing capture hooks elsewhere.
+
+If you want a visible startup reminder during the transition, keep it small. A
+rules-file note such as “Active memory: ai-memory; legacy export is historical
+reference only; use memory_query for retrieval” is safer than dumping large
+legacy context into every session.
+
+If you use the ChatGPT/Codex OAuth provider, sign in once before starting the
+server with `AI_MEMORY_LLM_PROVIDER=openai-oauth`:
+
+```bash
+ai-memory auth login openai-oauth
+ai-memory auth status
+```
+
+The login command stores only provider credentials in `<data_dir>/auth.json`.
+It is separate from `AI_MEMORY_AUTH_TOKEN`, which protects MCP, hooks, and the
+web UI.
+
+For GitHub Copilot, use the matching provider login before starting the server
+with `AI_MEMORY_LLM_PROVIDER=copilot`:
+
+```bash
+ai-memory auth login copilot
+ai-memory auth status
+```
+
+Copilot auth stores a GitHub user token, then the provider exchanges it for a
+short-lived Copilot API token before each LLM call.
+
 ## Browse the wiki in a browser
 
 Start the server with `--enable-web` and open
@@ -111,10 +233,26 @@ command: ["serve", "--transport", "http", "--bind", "0.0.0.0:49374", "--enable-w
 ```
 
 The web UI is read-only: project list, per-project page tree,
-breadcrumbs, rendered markdown, metadata, and FTS5 search. If the
-server has `AI_MEMORY_AUTH_TOKEN` set, the browser uses HTTP Basic auth:
-leave the username blank and paste the token as the password. MCP and
-hook clients continue to use `Authorization: Bearer <token>`.
+breadcrumbs, rendered markdown, metadata, and FTS5 search. In rendered
+pages, `[[wiki links]]` become clickable links to the target page —
+`[[path]]`, `[[path|label]]`, `[[project:path]]`, and
+`[[workspace/project:path]]` are all supported (resolved against the
+current page's project unless the target carries its own scope).
+`[[…]]` stays literal inside fenced code (` ``` ` and `~~~` close
+only by their own glyph), inline `` `…` `` code, and 4-space-indented
+code; external schemes inside the brackets (`http://`, `https://`,
+`mailto:`, `data:`, `javascript:`, `vbscript:`, `tel:`, `file:`)
+stay literal too. If the server has `AI_MEMORY_AUTH_TOKEN` set, the
+browser uses HTTP Basic auth: leave the username blank and paste the
+token as the password. MCP and hook clients continue to use
+`Authorization: Bearer <token>`.
+
+To host the web UI under a URL subpath behind a reverse proxy, the
+`--base-path` / `--web-slug` flags do the work — see
+[`docs/frontend-api.md`](frontend-api.md#6-custom-ui-hosting-and-base-paths)
+for the flag semantics and
+[`docs/https-via-proxy.md`](https-via-proxy.md#hosting-under-a-subpath)
+for the proxy-side walk-through.
 
 ![Project list homepage with four projects shown as cards with page counts and last activity.](web-projects-home.png)
 

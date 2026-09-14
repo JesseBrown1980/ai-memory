@@ -38,7 +38,11 @@ pub(crate) async fn handler(
 
     // Drop the leading H1 — the template already renders the title
     // in its header, so leaving it in the body duplicates it.
-    let body_html = markdown::render(markdown::strip_leading_h1(&markdown_doc.body));
+    let body_html = markdown::render(
+        markdown::strip_leading_h1(&markdown_doc.body),
+        &workspace,
+        &project,
+    );
 
     let project_href = project_href(&workspace, &project);
     let supersedes_path = meta.supersedes.unwrap_or_default();
@@ -47,6 +51,17 @@ pub(crate) async fn handler(
     } else {
         page_href(&workspace, &project, &supersedes_path)
     };
+
+    let (author_username, author_name, author_email) = meta.author.map_or_else(
+        || (String::new(), String::new(), String::new()),
+        |a| {
+            (
+                a.username,
+                a.name.unwrap_or_default(),
+                a.email.unwrap_or_default(),
+            )
+        },
+    );
 
     match (PageView {
         workspace,
@@ -62,6 +77,9 @@ pub(crate) async fn handler(
         supersedes_path,
         supersedes_href,
         body_html,
+        author_username,
+        author_name,
+        author_email,
     }
     .render())
     {
